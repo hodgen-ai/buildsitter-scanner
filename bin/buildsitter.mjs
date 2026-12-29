@@ -4,29 +4,46 @@ import path from "node:path";
 import {
   applyLocalPatches,
   checkLocalRepo,
+  databaseQuery,
   discoverLocalRepos,
   formatBuildsitterIgnoreLine,
+  formatList,
   getRuleGuide,
+  listExitCode,
+  listProjects,
   listRuleGuides,
   probeLiveUrl,
   startStdioMcpServer,
   toSarif210,
+  walkLocalRepo,
 } from "../src/index.mjs";
 
-const VERSION = "5.1.0";
+const VERSION = "5.2.0";
 
 function printHelp() {
   console.log(`Buildsitter CLI v${VERSION} (MIT) - Local-first deterministic security & live verification
 
 Commands:
-  buildsitter check [path] [flags]        Scan local repo (offline static + optional OSV runtime CVEs)
+  buildsitter check [path] [flags]        Scan one project: code, migration files and package versions
     --json                             Emit compact JSON output
     --format text|json|sarif           Output format (default: text)
     --include-patches                  Include deterministic line-anchored patches (default: true)
     --no-patches                       Omit patches array
     --max-patches <n>                  Cap returned patches (default: 20)
-    --offline                          Skip OSV.dev network calls (100% air-gapped)
-    --verbose-network                  Log narrow outbound OSV package tuple requests to stderr
+    --database <file|->                Use the result of the live database query (- reads standard input)
+    --offline                          Make no network requests
+    --verbose-network                  Print each request to stderr. Package names and versions go to OSV.dev.
+                                       If something matches, CISA's public list is downloaded too
+
+  buildsitter list [path...] [flags]      One list across projects: what to fix, and what to confirm
+    --dir <folder>                     Check every git project directly inside this folder. Extra working copies
+                                       of one project count once
+    --active <days>                    With --dir, only projects with a commit in the last <days>, such as 30d
+    --database <project>=<file>        Live database result for one project (repeat for more)
+    --offline, --verbose-network, --json
+
+  buildsitter database [path]             Print a read-only query for your Supabase SQL editor
+                                       Save its result, then run: buildsitter check --database <file>
 
   buildsitter apply [patchId...] [flags]  Apply deterministic patches atomically (defaults to --dry-run)
     --safe                             Apply all autoApplySafe=true patches (skips human-gated cleanly, exit 0)
@@ -58,7 +75,7 @@ Commands:
 
 Exit codes:
   0 = pass (or apply --safe partial pass)
-  1 = block (Critical/High security finding or confirmed live exposure)
+  1 = block (Critical/High security finding or confirmed live exposure). For list: a confirmed one
   2 = warn (unverified_empty, auth_gated, needs_key, or medium/low findings)
   3 = error (invalid args, git drift, sha/hunk mismatch, unreachable)`);
 }
@@ -67,6 +84,22 @@ function getFlagValue(args, name) {
   const idx = args.indexOf(name);
   if (idx < 0 || idx + 1 >= args.length) return null;
   return args[idx + 1];
+}
+
+/** One folder for each project in here: the main copy, or the copy with the latest commit when the main one is elsewhere. */
+function projectsIn(baseDir, active) {
+  const days = active ? Number.parseInt(active, 10) : 0;
+  if (active && !(days > 0)) throw new Error("Use --active with a number of days, such as --active 30d.");
+  const projects = new Map();
+  // Newest commit first, so the first copy says when the project was last worked on.
+  for (const r of discoverLocalRepos({ baseDir, activeDays: 0 })) projects.set(r.commonDir, [...(projects.get(r.commonDir) ?? []), r]);
+  return [...projects.values()]
+    .filter(([latest]) => !days || Date.parse(latest.pushedAt ?? "") >= Date.now() - days * 86_400_000)
+    .map((copies) => (copies.find((r) => !r.isWorktree) ?? copies[0]).path);
+}
+
+function getFlagValues(args, name) {
+  return args.flatMap((a, i) => (a === name && args[i + 1] !== undefined ? [args[i + 1]] : []));
 }
 
 function hasFlag(args, name) {
@@ -114,6 +147,10 @@ function installPrePushHook(rootDir, uninstall = false) {
 ${marker}
 # Runs offline static Buildsitter security checks (<3s). Bypass anytime with standard: git push --no-verify
 buildsitter check --offline
+code=$?
+# 2 means questions to read, not a reason to stop the push.
+[ "$code" -eq 2 ] && exit 0
+exit "$code"
 `;
   fs.writeFileSync(hookPath, script, { mode: 0o755 });
   return { action: "installed", hookPath };
@@ -141,7 +178,7 @@ async function main() {
   }
 
   if (cmd === "check") {
-    const pos = positionalArgs(rest, ["--format", "--max-patches"]);
+    const pos = positionalArgs(rest, ["--format", "--max-patches", "--database"]);
     const targetPath = pos[0] || process.cwd();
     const format = hasFlag(rest, "--json") ? "json" : (getFlagValue(rest, "--format") || "text").toLowerCase();
     const includePatches = !hasFlag(rest, "--no-patches");
@@ -150,8 +187,12 @@ async function main() {
     const offline = hasFlag(rest, "--offline");
     const verboseNetwork = hasFlag(rest, "--verbose-network");
 
+    const databaseFile = getFlagValue(rest, "--database");
+    if (hasFlag(rest, "--database") && !databaseFile) throw new Error("--database needs the file that holds the query result, or - for standard input.");
+
     const res = await checkLocalRepo({
       rootPath: targetPath,
+      ...(databaseFile ? { databaseResult: fs.readFileSync(databaseFile === "-" ? 0 : databaseFile, "utf8") } : {}),
       includePatches,
       maxPatches: Number.isFinite(maxPatches) ? maxPatches : 20,
       offline,
@@ -166,12 +207,12 @@ async function main() {
       console.log(
         `Buildsitter v${VERSION} | ${res.repoName} | ${res.verdict.toUpperCase()} | ${res.filesScanned}/${res.fileCoverage?.listed ?? "?"} files, ${res.packagesChecked}/${res.packagesListed} package versions (${res.advisoryStatus}, ${res.durationMs}ms)`,
       );
-      if (res.coverageStatus === "incomplete") console.error("Incomplete review. Check file sizes, links, read permissions and advisory access.");
+      if (res.coverageStatus === "incomplete") console.error("Not finished. The notes below say what is missing.");
       if (res.findings.length === 0) {
         console.log("  0 security findings.");
       } else {
         for (const f of res.findings) {
-          console.log(`  [${f.severity.toUpperCase()}] ${f.ruleId} ${f.path}${f.line ? `:${f.line}` : ""}`);
+          console.log(`  [${f.severity.toUpperCase()}${f.confirmed ? "" : ", not confirmed"}] ${f.ruleId} ${f.path}${f.line ? `:${f.line}` : ""}`);
           console.log(`    ${f.message}`);
           if (f.patchId) {
             console.log(
@@ -180,8 +221,42 @@ async function main() {
           }
         }
       }
+      if (res.developmentOnly.length) console.log(`  Packages with known flaws used only for development: ${res.developmentOnly.map((p) => `${p.name} ${p.version}`).join(", ")}.`);
+      for (const note of res.notes) console.log(`  Note: ${note}`);
     }
     process.exit(res.exitCode);
+  }
+
+  if (cmd === "database") {
+    console.log(databaseQuery(walkLocalRepo(positionalArgs(rest)[0] || process.cwd()).files));
+    return;
+  }
+
+  if (cmd === "list") {
+    const dirs = getFlagValues(rest, "--dir");
+    const paths = [...positionalArgs(rest, ["--dir", "--database", "--active"]), ...dirs.flatMap((d) => projectsIn(d, getFlagValue(rest, "--active")))];
+    if (!paths.length && !dirs.length) paths.push(process.cwd());
+    const names = paths.map((p) => path.basename(path.resolve(p)));
+    const results = new Map(getFlagValues(rest, "--database").map((pair) => {
+      const at = pair.indexOf("=");
+      if (at < 1 || !names.includes(pair.slice(0, at))) throw new Error(`Use --database <project>=<file>. Projects: ${names.join(", ")}.`);
+      return [pair.slice(0, at), fs.readFileSync(pair.slice(at + 1), "utf8")];
+    }));
+    const checks = [], waiting = [...paths.entries()];
+    // Four at a time: most of the wait is for the public advisory list.
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      for (let next = waiting.shift(); next; next = waiting.shift()) {
+        const [i, rootPath] = next;
+        checks[i] = await checkLocalRepo({
+          rootPath, databaseResult: results.get(names[i]), includePatches: false,
+          offline: hasFlag(rest, "--offline"), verboseNetwork: hasFlag(rest, "--verbose-network"),
+        });
+      }
+    }));
+    const list = listProjects(checks);
+    console.log(hasFlag(rest, "--json") ? JSON.stringify(list, null, 2) : formatList(list));
+    process.exitCode = listExitCode(list);
+    return;
   }
 
   if (cmd === "apply") {

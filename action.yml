@@ -15,7 +15,7 @@ inputs:
     required: false
     default: "buildsitter.sarif"
   offline:
-    description: "Skip live OSV.dev package tuple checks (100% air-gapped)"
+    description: "Make no network requests. Package versions are not checked against public advisories"
     required: false
     default: "false"
   fail-on-block:

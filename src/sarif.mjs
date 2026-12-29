@@ -15,7 +15,7 @@ function toSecuritySeverityScore(severity) {
   return "3.0";
 }
 
-export function toSarif210(checkResult, toolVersion = "5.1.0") {
+export function toSarif210(checkResult, toolVersion = "5.2.0") {
   const rulesMap = new Map();
   const results = [];
 
@@ -43,7 +43,7 @@ export function toSarif210(checkResult, toolVersion = "5.1.0") {
       locations: [
         {
           physicalLocation: {
-            artifactLocation: { uri: f.path },
+            artifactLocation: { uri: encodeURI(f.path) },
             region: {
               startLine: Math.max(1, f.line ?? 1),
             },
@@ -53,6 +53,7 @@ export function toSarif210(checkResult, toolVersion = "5.1.0") {
       properties: {
         category: f.category,
         severity: f.severity,
+        confirmed: f.confirmed !== false,
         patchId: f.patchId ?? null,
         autoApplySafe: Boolean(f.autoApplySafe),
         requiresHumanApproval: Boolean(f.requiresHumanApproval),

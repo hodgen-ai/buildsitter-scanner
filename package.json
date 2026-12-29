@@ -1,6 +1,6 @@
 {
   "name": "buildsitter",
-  "version": "5.1.0",
+  "version": "5.2.0",
   "description": "Local-first deterministic security engine, live deployment probe, SARIF 2.1.0 generator, zero-egress GitHub Action, and stdio MCP server for AI-built web and Python apps.",
   "license": "MIT",
   "type": "module",

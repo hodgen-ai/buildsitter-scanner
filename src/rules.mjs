@@ -10,9 +10,9 @@ const RULE_GUIDES = [
     autoApplySafe: false,
     requiresHumanApproval: true,
     whyItMatters:
-      "Any caller with your public Supabase publishable/anon key can read or modify every row in this table over PostgREST.",
+      "If this table is reachable with your public Supabase key and has no row protection, anyone with that key can read or change every row. Migration files can be out of date, so the live database has the final answer.",
     howToFix:
-      "Create an idempotent forward SQL migration enabling Row Level Security and adding explicit SELECT/INSERT/UPDATE policies matched to your auth model.",
+      "Check the live database first: run `buildsitter database` and pass its result back to the check. If the table is open, add a new migration that turns on Row Level Security, with rules that match who should read and change each row.",
     breakingRiskGuidance:
       "Check public forms (waitlists, bookings, checkout leads) and unauthenticated anon routes before locking down. Server routes using service_role bypass RLS safely; @supabase/ssr routes enforce auth.uid() policies.",
     exampleFix:
@@ -28,7 +28,7 @@ const RULE_GUIDES = [
     category: "rls-auth",
     autoApplySafe: false,
     requiresHumanApproval: true,
-    whyItMatters: "An overly open write policy lets anonymous callers overwrite or delete rows even with RLS enabled.",
+    whyItMatters: "If this rule applies to signed-out visitors, they can change or delete any row in the table, even with Row Level Security on. A rule that lets people add rows can be normal for a public form.",
     howToFix: "Replace `USING (true)` / `WITH CHECK (true)` with an ownership check using `(SELECT auth.uid())`.",
     breakingRiskGuidance: "Verify whether a public form submits directly to this table before tightening INSERT policies.",
     exampleFix:
@@ -192,16 +192,18 @@ const RULE_GUIDES = [
   {
     ruleId: "OSV-RUNTIME-CVE",
     aliases: ["osv-runtime-cve", "CVE-2025-29927"],
-    title: "Known runtime vulnerability in installed dependency",
+    title: "An installed package has known flaws",
     severity: "high",
     category: "deps",
-    autoApplySafe: true,
-    requiresHumanApproval: false,
-    whyItMatters: "Attackers actively scan for published runtime package vulnerabilities.",
-    howToFix: "Bump the dependency to the highest fixed version and refresh your lockfile.",
-    breakingRiskGuidance: "Run typecheck, build, and tests after refreshing lockfiles.",
-    exampleFix: '"next": ">=15.5.7"',
-    liveVerificationStep: "Re-run `buildsitter check --json` after lockfile refresh.",
+    autoApplySafe: false,
+    requiresHumanApproval: true,
+    whyItMatters:
+      "The installed version has published flaws. A flaw that CISA lists as exploited, or known malware, comes first. The rest can go in your next planned update.",
+    howToFix:
+      "Update to the version named in the finding. It was looked up again and has no known flaws at the time of the check. If the finding says no safe version was found, replace the package or limit where it is used. Then refresh your lockfile.",
+    breakingRiskGuidance: "Run your type check, tests and build after the update. A major version can change how the package works, so plan that one.",
+    exampleFix: "pnpm update <package>@<version from the finding>",
+    liveVerificationStep: "Run `buildsitter check --json` again after the lockfile changes.",
   },
 ];
 
@@ -231,7 +233,7 @@ export function getRuleGuide(rawRuleId) {
 
   if (/^(CVE|GHSA|PYSEC|OSV)-/i.test(clean)) {
     const base = RULE_GUIDES.find((g) => g.ruleId === "OSV-RUNTIME-CVE");
-    return { ...base, ruleId: clean.toUpperCase(), title: `Runtime dependency advisory ${clean.toUpperCase()}` };
+    return { ...base, ruleId: clean.toUpperCase(), title: `An installed package has a known flaw (${clean.toUpperCase()})` };
   }
   if (/^SECRET-/i.test(clean) || clean.toUpperCase() === "PY-HARDCODED-SECRET") {
     const base = RULE_GUIDES.find((g) => g.ruleId === "SECRET-STRIPE-LIVE");

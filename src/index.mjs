@@ -1,3 +1,4 @@
+export { databaseQuery, readDatabaseResult } from "./database-live.mjs";
 export {
   formatBuildsitterIgnoreLine,
   isFindingIgnored,
@@ -6,6 +7,8 @@ export {
   normalizeRuleAlias,
   parseBuildsitterIgnore,
 } from "./ignore.mjs";
+export { formatList, listExitCode, listProjects } from "./list.mjs";
+export { readDependencies } from "./lockfiles.mjs";
 export { handleLocalMcpRpc, startStdioMcpServer, STDIO_MCP_TOOLS } from "./mcp-stdio.mjs";
 export { applyLocalPatches } from "./patcher.mjs";
 export { isPrivateOrReservedIp, probeLiveUrl, validateProbeUrl } from "./probe.mjs";
@@ -16,7 +19,6 @@ export {
   computeDeterministicPatchId,
   EMPTY_FILE_SHA256,
   extractProbeHints,
-  parseManifestDependencies,
   sha256Hex,
 } from "./scanner.mjs";
 export { discoverLocalRepos, readGitState, walkLocalRepo } from "./walker.mjs";

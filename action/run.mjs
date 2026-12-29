@@ -47,7 +47,7 @@ export async function runBuildsitterAction(overrides = {}) {
   });
 
   // 1. Write SARIF 2.1.0 report
-  const sarif = toSarif210(check, "5.1.0");
+  const sarif = toSarif210(check, "5.2.0");
   fs.mkdirSync(path.dirname(sarifPath), { recursive: true });
   fs.writeFileSync(sarifPath, `${JSON.stringify(sarif, null, 2)}\n`, "utf8");
 
@@ -122,12 +122,13 @@ export async function runBuildsitterAction(overrides = {}) {
       "",
     ];
     if (check.findings.length > 0) {
-      lines.push("| Severity | Rule | Path | Human Approval |");
-      lines.push("| --- | --- | --- | --- |");
+      lines.push("| Severity | Status | Rule | Path | Human Approval |");
+      lines.push("| --- | --- | --- | --- | --- |");
       for (const f of check.findings.slice(0, 20)) {
-        lines.push(`| ${f.severity.toUpperCase()} | \`${f.ruleId}\` | \`${f.path}${f.line ? `:${f.line}` : ""}\` | ${f.requiresHumanApproval ? "Required" : "Safe Auto-Apply"} |`);
+        lines.push(`| ${f.severity.toUpperCase()} | ${f.confirmed ? "Confirmed" : "Not confirmed"} | \`${f.ruleId}\` | \`${f.path}${f.line ? `:${f.line}` : ""}\` | ${f.requiresHumanApproval ? "Required" : "Safe Auto-Apply"} |`);
       }
     }
+    if (check.notes.length) lines.push("", ...check.notes.map((n) => `- ${n}`));
     fs.appendFileSync(summaryFile, `${lines.join("\n")}\n`, "utf8");
   }
 

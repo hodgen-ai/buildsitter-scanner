@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import { isFindingIgnored, parseBuildsitterIgnore } from "./ignore.mjs";
-import { queryAdvisories } from "./advisory-pages.mjs";
+import { checkAccess } from "./access.mjs";
+import { SEVERITY_RANK } from "./attention.mjs";
+import { liveDatabaseFindings, readDatabaseResult, databaseFingerprint } from "./database-live.mjs";
+import { checkDatabaseFiles, protectTableSql, tablesInFiles } from "./database.mjs";
+import { checkPackages, packageGaps } from "./packages.mjs";
 import { walkLocalRepo } from "./walker.mjs";
 
 export const EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -36,70 +40,10 @@ function isTestOrFixturePath(p) {
 }
 
 // =========================================================================
-// 1. SUPABASE RLS & CLIENT PRIVILEGE DETECTOR
+// 1. SUPABASE SERVICE KEY IN BROWSER CODE
 // =========================================================================
-function detectSupabaseRls(files) {
+function detectClientServiceKey(files) {
   const findings = [];
-  const rlsEnabled = new Set();
-
-  for (const f of files) {
-    if (!/\.sql$/i.test(f.path)) continue;
-    for (const m of f.content.matchAll(
-      /ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:["']?([a-zA-Z0-9_]+)["']?\.)?["']?([a-zA-Z0-9_]+)["']?\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY/gi,
-    )) {
-      const schema = (m[1] || "public").toLowerCase();
-      const table = m[2].toLowerCase();
-      rlsEnabled.add(`${schema}.${table}`);
-      rlsEnabled.add(table);
-    }
-  }
-
-  for (const f of files) {
-    if (!/\.sql$/i.test(f.path)) continue;
-    const createRx =
-      /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["']?([a-zA-Z0-9_]+)["']?\.)?["']?([a-zA-Z0-9_]+)["']?/gi;
-    for (const m of f.content.matchAll(createRx)) {
-      const schema = (m[1] || "public").toLowerCase();
-      const table = m[2].toLowerCase();
-      const qualified = `${schema}.${table}`;
-      if (!rlsEnabled.has(qualified) && !rlsEnabled.has(table)) {
-        findings.push({
-          ruleId: "SUPA-RLS-0013",
-          severity: "critical",
-          category: "rls-auth",
-          path: f.path,
-          line: lineOfIndex(f.content, m.index ?? 0),
-          tableName: table,
-          message: `Table ${qualified} has no ENABLE ROW LEVEL SECURITY statement. Anyone with your public anon key can read or modify every row.`,
-        });
-      }
-    }
-
-    const openWriteRx = /CREATE\s+POLICY[\s\S]{0,220}?\bFOR\s+(?:INSERT|UPDATE|DELETE|ALL)\b[\s\S]{0,220}?(?:USING|WITH\s+CHECK)\s*\(\s*true\s*\)/gi;
-    for (const m of f.content.matchAll(openWriteRx)) {
-      findings.push({
-        ruleId: "SUPA-RLS-0024",
-        severity: "critical",
-        category: "rls-auth",
-        path: f.path,
-        line: lineOfIndex(f.content, m.index ?? 0),
-        message: "RLS write policy uses USING (true) or WITH CHECK (true), allowing unrestricted public writes.",
-      });
-    }
-
-    const userMetaRx = /CREATE\s+POLICY[\s\S]{0,300}?user_metadata/gi;
-    for (const m of f.content.matchAll(userMetaRx)) {
-      findings.push({
-        ruleId: "SUPA-RLS-0015",
-        severity: "critical",
-        category: "rls-auth",
-        path: f.path,
-        line: lineOfIndex(f.content, m.index ?? 0),
-        message: "RLS policy trusts editable user_metadata claims instead of app_metadata or a roles table.",
-      });
-    }
-  }
-
   // Browser-exposed service_role key
   for (const f of files) {
     if (isTestOrFixturePath(f.path) || !/\.(?:ts|tsx|js|jsx|mjs)$/i.test(f.path)) continue;
@@ -124,68 +68,13 @@ function detectSupabaseRls(files) {
 }
 
 // =========================================================================
-// 2. NEXT.JS ROUTE, SERVER ACTION & STRIPE WEBHOOK DETECTOR
+// 2. FRONTEND AND CONFIG HARDENING
 // =========================================================================
-function detectNextAndStripe(files) {
+function detectWebHardening(files) {
   const findings = [];
-  const authGuardRx = /\b(?:getUser|getServerSession|auth\s*\(|currentUser|requireAuth|requireUser|authenticateRequest|authenticateBearerKey|verifySession|verifySignedSessionToken|validateSession|checkAuth|x-cron-secret|CRON_SECRET)\b/i;
-
   for (const f of files) {
     if (isTestOrFixturePath(f.path) || !/\.(?:ts|tsx|js|jsx|mjs)$/i.test(f.path)) continue;
 
-    // Stripe webhook raw body check
-    if (/stripe/i.test(f.content) && /webhook/i.test(f.path)) {
-      const usesConstruct = /constructEvent\s*\(/.test(f.content);
-      const readsJsonDirectly = /await\s+req(?:uest)?\.json\s*\(/.test(f.content);
-      if (!usesConstruct || readsJsonDirectly) {
-        const idx = f.content.search(/req(?:uest)?\.json|POST/);
-        findings.push({
-          ruleId: "STRIPE-RAW-BODY",
-          severity: "high",
-          category: "payments",
-          path: f.path,
-          line: lineOfIndex(f.content, idx >= 0 ? idx : 0),
-          message: "Stripe webhook parses req.json() or skips stripe.webhooks.constructEvent() raw-body signature verification.",
-        });
-      }
-      continue;
-    }
-
-    // Mutating Next.js App Router API routes
-    const isApiRoute = /(^|\/)(?:src\/)?app\/api\/.*\/route\.[jt]sx?$/.test(f.path);
-    if (isApiRoute && !/\/(?:health|ping|webhooks?|auth|login|callback|public|token|mcp|v1\/)\b/i.test(f.path)) {
-      const hasMutationExport = /export\s+async\s+function\s+(?:POST|PUT|PATCH|DELETE)\b/.test(f.content);
-      const mutatesDb = /\.(?:insert|update|delete|upsert)\s*\(|prisma\.\w+\.(?:create|update|delete)/i.test(f.content);
-      if (hasMutationExport && mutatesDb && !authGuardRx.test(f.content)) {
-        const idx = f.content.search(/export\s+async\s+function\s+(?:POST|PUT|PATCH|DELETE)/);
-        findings.push({
-          ruleId: "NEXT-ROUTE-NO-AUTH",
-          severity: "high",
-          category: "rls-auth",
-          path: f.path,
-          line: lineOfIndex(f.content, idx >= 0 ? idx : 0),
-          message: "Mutating Next.js Route Handler writes to database without checking user authentication.",
-        });
-      }
-    }
-
-    // Mutating Server Actions
-    if (/^\s*["']use server["']/.test(f.content)) {
-      const mutatesDb = /\.(?:insert|update|delete|upsert)\s*\(|prisma\.\w+\.(?:create|update|delete)/i.test(f.content);
-      if (mutatesDb && !authGuardRx.test(f.content)) {
-        const idx = f.content.search(/export\s+async\s+function/);
-        findings.push({
-          ruleId: "NEXT-ACTION-NO-AUTH",
-          severity: "critical",
-          category: "rls-auth",
-          path: f.path,
-          line: lineOfIndex(f.content, idx >= 0 ? idx : 0),
-          message: 'Mutating "use server" Action updates database without calling auth.getUser() or an auth guard.',
-        });
-      }
-    }
-
-    // Hardening checks
     const httpScriptMatch = /<script\b[^>]*\bsrc\s*=\s*["']http:\/\/(?!localhost\b|127\.0\.0\.1\b)[^"']+["']/i.exec(f.content);
     if (httpScriptMatch) {
       findings.push({
@@ -322,16 +211,18 @@ const SECRET_PATTERNS = [
   { ruleId: "SECRET-OPENAI", rx: /\bsk-proj-[A-Za-z0-9_-]{32,}\b/g, msg: "Hardcoded OpenAI API key detected. Rotate and move to server env." },
   { ruleId: "SECRET-AWS-KEY", rx: /\bAKIA[0-9A-Z]{16}\b/g, msg: "Hardcoded AWS access key ID detected. Rotate in IAM immediately." },
   { ruleId: "SECRET-GITHUB", rx: /\b(?:ghp|gho|ghs)_[A-Za-z0-9]{30,}\b/g, msg: "Hardcoded GitHub token detected. Revoke and rotate immediately." },
-  { ruleId: "SECRET-PRIVATE-KEY", rx: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, msg: "Private key material committed in source file. Rotate key and remove from git." },
+  // The header alone is also in code that reads keys, so the key itself has to follow it.
+  { ruleId: "SECRET-PRIVATE-KEY", rx: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----(?:\\+[nr]|[\s"'`+,]|(?:Proc-Type|DEK-Info):[^\n\\]*)*[A-Za-z0-9+/]{32,}/g, msg: "Private key material committed in source file. Rotate key and remove from git." },
 ];
 
 function detectSecrets(files) {
   const findings = [];
   for (const f of files) {
     if (isTestOrFixturePath(f.path)) continue;
-    if (/\.env\.example$|\.env\.sample$|\.env\.template$/i.test(f.path)) continue;
+    // A template is meant to be shared, so only a real key inside it is a problem.
+    const template = /\.(?:example|sample|template|dist)$/i.test(f.path);
 
-    if (/(^|\/)\.env(?:\.[^/]+)?$/i.test(f.path) && /^[A-Z][A-Z0-9_]{2,}\s*=\s*\S+/m.test(f.content)) {
+    if (!template && /(^|\/)\.env(?:\.[^/]+)?$/i.test(f.path) && /^[A-Z][A-Z0-9_]{2,}\s*=\s*\S+/m.test(f.content)) {
       findings.push({
         ruleId: "ENV-COMMITTED-IN-REPO",
         severity: "critical",
@@ -363,87 +254,17 @@ function detectSecrets(files) {
 }
 
 // =========================================================================
-// 5. UNIVERSAL RUNTIME LOCKFILE PARSER + OPTIONAL OSV.DEV CHECK
-//    (Sends ONLY { ecosystem, name, version } tuples, inspectable via --verbose-network)
-// =========================================================================
-export function parseManifestDependencies(files) {
-  const deps = [];
-  const seen = new Set();
-  const add = (ecosystem, name, version, filePath) => {
-    const cleanVer = String(version ?? "").trim().replace(/^[\^~>=<]+\s*/, "");
-    if (!name || !cleanVer || !/^[0-9]/.test(cleanVer)) return;
-    const key = `${ecosystem}::${name.toLowerCase()}::${cleanVer}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    deps.push({ ecosystem, name, version: cleanVer, filePath });
-  };
-
-  for (const f of files) {
-    const base = f.path.split("/").pop()?.toLowerCase() ?? "";
-    if (base === "package.json") {
-      try {
-        const pkg = JSON.parse(f.content);
-        for (const [name, ver] of Object.entries(pkg.dependencies ?? {})) {
-          if (typeof ver === "string") add("npm", name, ver, f.path);
-        }
-      } catch {}
-    } else if (/^requirements.*\.txt$/i.test(base)) {
-      for (const line of f.content.split(/\r?\n/)) {
-        const m = /^\s*([A-Za-z0-9_.-]+)\s*(?:==|>=|~=)\s*([0-9][0-9A-Za-z._-]*)/.exec(line);
-        if (m) add("PyPI", m[1], m[2], f.path);
-      }
-    } else if (base === "pyproject.toml") {
-      for (const m of f.content.matchAll(/["']([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:==|>=|~=)\s*([0-9][0-9A-Za-z._-]*)/g)) {
-        add("PyPI", m[1], m[2], f.path);
-      }
-    } else if (base === "go.mod") {
-      for (const m of f.content.matchAll(/^\s*([a-zA-Z0-9._/-]+)\s+v([0-9]+\.[0-9]+\.[0-9A-Za-z.-]*)/gm)) {
-        add("Go", m[1], m[2], f.path);
-      }
-    } else if (base === "cargo.lock") {
-      for (const m of f.content.matchAll(/\[\[package\]\][\s\S]{0,160}?name\s*=\s*"([^"]+)"[\s\S]{0,80}?version\s*=\s*"([^"]+)"/g)) {
-        add("crates.io", m[1], m[2], f.path);
-      }
-    }
-  }
-  return deps;
-}
-
-async function queryOsvBatch(deps, { fetchImpl = fetch, verboseNetwork = false } = {}) {
-  if (verboseNetwork && deps.length) {
-    process.stderr.write(`[buildsitter network] OSV query batches for ${deps.length} package tuples, zero source code\n`);
-  }
-  const rows = await queryAdvisories(deps, fetchImpl);
-  const findings = [];
-  for (const {dep, ids} of rows) {
-    if (ids.size === 0) continue;
-    const vulnIds = [...ids];
-    findings.push({
-      ruleId: vulnIds[0],
-      severity: "high",
-      category: "deps",
-      path: dep.filePath,
-      line: 1,
-      message: `Runtime package ${dep.name}@${dep.version} (${dep.ecosystem}) matches ${vulnIds.length} OSV advisory(ies): ${vulnIds.slice(0, 3).join(", ")}.`,
-      advisoryRef: {
-        id: vulnIds[0],
-        packageName: dep.name,
-        installedVersion: dep.version,
-        relatedVulnIds: vulnIds,
-      },
-    });
-  }
-  return {findings, checked:rows.filter(row=>row.complete).length};
-}
-
-// =========================================================================
-// 6. PROBE HINTS & AFFECTED ROUTES EXTRACTOR
+// 5. PROBE HINTS & AFFECTED ROUTES EXTRACTOR
 // =========================================================================
 export function extractProbeHints(files) {
   let supabaseUrl = null;
   const tables = new Set();
   const rlsConfirmedTables = new Set();
   let apiFramework = "unknown";
+  for (const t of tablesInFiles(files)) {
+    tables.add(t.name);
+    if (t.protected) rlsConfirmedTables.add(t.name);
+  }
 
   for (const f of files) {
     if (!supabaseUrl) {
@@ -455,14 +276,6 @@ export function extractProbeHints(files) {
       else if (/\bFastAPI\s*\(/i.test(f.content)) apiFramework = "fastapi";
       else if (/\bDJANGO_SETTINGS_MODULE\b|\bfrom\s+django\b/i.test(f.content)) apiFramework = "django";
       else if (/\bFlask\s*\(/i.test(f.content)) apiFramework = "flask";
-    }
-    if (/\.sql$/i.test(f.path)) {
-      for (const m of f.content.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["']?[a-zA-Z0-9_]+["']?\.)?["']?([a-zA-Z0-9_]+)["']?/gi)) {
-        tables.add(m[1].toLowerCase());
-      }
-      for (const m of f.content.matchAll(/ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:["']?[a-zA-Z0-9_]+["']?\.)?["']?([a-zA-Z0-9_]+)["']?\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY/gi)) {
-        rlsConfirmedTables.add(m[1].toLowerCase());
-      }
     }
     if (/\.(?:ts|tsx|js|jsx|mjs)$/i.test(f.path)) {
       for (const m of f.content.matchAll(/\.from\(\s*["']([a-zA-Z0-9_]+)["']\s*\)/g)) {
@@ -508,30 +321,25 @@ function detectAffectedRoutes(files, tableName) {
 }
 
 // =========================================================================
-// 7. CANONICAL LINE-ANCHORED PATCH PLANNER (ZERO unifiedDiff BLOAT)
+// 6. CANONICAL LINE-ANCHORED PATCH PLANNER (ZERO unifiedDiff BLOAT)
 // =========================================================================
 function buildPatchForFinding(f, findingId, files, fileMap, timestampSlug) {
   if (f.ruleId === "SUPA-RLS-0013" && f.tableName) {
-    const patchId = computeDeterministicPatchId(f.ruleId, `table:${f.tableName}`);
+    const schema = f.schema ?? "public";
+    const full = `${schema}.${f.tableName}`;
+    const patchId = computeDeterministicPatchId(f.ruleId, `table:${schema === "public" ? f.tableName : full}`);
     const affectedRoutes = detectAffectedRoutes(files, f.tableName);
     const anonRoutes = affectedRoutes.filter((r) => r.supabaseClient === "anon_unauthenticated");
     const breakingRiskNote =
       anonRoutes.length > 0
         ? `Unauthenticated route(s) (${anonRoutes.map((r) => r.path).join(", ")}) write/read ${f.tableName}; add an explicit policy before pushing.`
-        : `Enabling RLS blocks unauthenticated PostgREST reads on public.${f.tableName}; verify public forms still work.`;
+        : !f.ownerColumn
+          ? `No one but your server can use ${full} after this. Add a policy first if your app's pages read or change it.`
+          : `Enabling RLS blocks unauthenticated PostgREST reads on ${full}; verify public forms still work.`;
 
-    const migrationPath = `supabase/migrations/${timestampSlug}_lock_${f.tableName}.sql`;
-    const sqlBody = [
-      `-- Idempotent Buildsitter RLS migration for public.${f.tableName}`,
-      "BEGIN;",
-      `ALTER TABLE public.${f.tableName} ENABLE ROW LEVEL SECURITY;`,
-      `DROP POLICY IF EXISTS "authenticated_owner_read_${f.tableName}" ON public.${f.tableName};`,
-      `CREATE POLICY "authenticated_owner_read_${f.tableName}" ON public.${f.tableName}`,
-      "  FOR SELECT TO authenticated",
-      "  USING (user_id = (SELECT auth.uid()));",
-      "COMMIT;",
-      "",
-    ].join("\n");
+    const folder = /^(?:.*\/)?supabase\/migrations\//.exec(f.path)?.[0] ?? "supabase/migrations/";
+    const migrationPath = `${folder}${timestampSlug}_lock_${f.tableName.replace(/[^\w-]/g, "_")}.sql`;
+    const sqlBody = protectTableSql({ schema, table: f.tableName, ownerColumn: f.ownerColumn });
 
     return {
       patchId,
@@ -602,6 +410,50 @@ function buildPatchForFinding(f, findingId, files, fileMap, timestampSlug) {
   return null;
 }
 
+/** Files say what someone meant to run. A result from the live database replaces them. */
+function checkDatabase(files, resultText) {
+  const tables = tablesInFiles(files);
+  const fromFiles = checkDatabaseFiles(files);
+  const counts = { tablesInFiles: tables.length };
+  if (resultText !== undefined && resultText !== null) {
+    const live = readDatabaseResult(resultText, { files });
+    if (live.status === "ok") {
+      // One result covers one database. Keep the file checks when the project has more.
+      const several = new Set(tables.map((t) => t.project)).size > 1;
+      const answered = new Set(live.database.attention.map((t) => `${t.schema}.${t.name}`));
+      return {
+        findings: [...liveDatabaseFindings(live.database, files), ...fromFiles.findings.filter((f) => f.ruleId === "SUPA-RLS-0015" || (several && !answered.has(f.table)))],
+        notes: [live.message, ...(several ? ["This project has more than one database. That result covers one of them."] : [])],
+        summary: { status: "ok", ...counts, tablesChecked: live.database.tables_checked, fingerprint: databaseFingerprint(live.database), unsure: [] },
+      };
+    }
+    const message = live.message.includes("not checked") ? live.message : `${live.message} The live database was not checked.`;
+    return { findings: fromFiles.findings, notes: [message], failed: true, summary: { status: live.status, ...counts, unsure: fromFiles.unsure } };
+  }
+  const notes = [];
+  if (tables.length) notes.push(`We read ${tables.length} database table${tables.length === 1 ? "" : "s"} from your migration files, not from the live database. Run \`buildsitter database\` for a read-only query that checks it.`);
+  if (fromFiles.unsure.length) notes.push(`The files don't show whether ${fromFiles.unsure.length} of them ${fromFiles.unsure.length === 1 ? "is" : "are"} protected.`);
+  return { findings: fromFiles.findings, notes, summary: { status: tables.length ? "not_checked" : "none", ...counts, unsure: fromFiles.unsure } };
+}
+
+function packageFinding(p) {
+  const { name, version, scope, title, effect, action, level, isMalware, isExploited, upgrade } = p;
+  return {
+    ruleId: p.advisories[0].id, severity: p.severity, confirmed: p.confirmed, category: "deps", path: p.file, line: null,
+    message: `${title}. ${effect} ${action}`,
+    package: { name, version, scope, title, effect, action, level, isMalware, isExploited, upgrade,
+      advisories: p.advisories.map((a) => ({ id: a.id, title: a.title, severity: a.severity, exploited: a.exploited, ...(a.fixedVersion ? { fixedVersion: a.fixedVersion } : {}) })) },
+  };
+}
+
+/** For --verbose-network: say what goes out before it goes. */
+const announced = (fetchImpl) => (url, init) => {
+  const { host, pathname } = new URL(String(url));
+  const sends = init?.body ? "package names and versions, no source code" : "nothing sent";
+  process.stderr.write(`[buildsitter network] ${init?.method ?? "GET"} ${host}${pathname} (${sends})\n`);
+  return fetchImpl(url, init);
+};
+
 // =========================================================================
 // MAIN LOCAL CHECK ENTRYPOINT
 // =========================================================================
@@ -610,6 +462,7 @@ export async function checkLocalRepo(options = {}) {
   let files = options.files ?? null;
   let fileCoverage = null;
   let git = options.git ?? null;
+  let allPaths = options.allPaths;
   let repoName = options.repoName ?? "workspace";
   let buildsitterignore = options.buildsitterignore ?? "";
 
@@ -617,6 +470,7 @@ export async function checkLocalRepo(options = {}) {
     const walked = walkLocalRepo(options.rootPath, { maxFiles: options.maxFiles });
     fileCoverage = walked.fileCoverage;
     files = walked.files;
+    allPaths = walked.allPaths;
     git = walked.git;
     repoName = options.repoName ?? walked.repoName;
     buildsitterignore = [walked.buildsitterignore, buildsitterignore].filter(Boolean).join("\n");
@@ -627,29 +481,30 @@ export async function checkLocalRepo(options = {}) {
   const ignoreEntries = parseBuildsitterIgnore(buildsitterignore);
   const probeHints = extractProbeHints(files);
 
-  const rawDeps = parseManifestDependencies(files);
-  const { findings: osvFindings, checked } = options.offline
-    ? { findings: [], checked: 0 }
-    : await queryOsvBatch(rawDeps, {
-        fetchImpl: options.fetchImpl ?? fetch,
-        verboseNetwork: Boolean(options.verboseNetwork),
-      });
+  const database = checkDatabase(files, options.databaseResult);
+  const access = checkAccess(files);
+  const packages = await checkPackages({
+    files, allPaths, ignoreEntries, liveNetwork: !options.offline,
+    fetchImpl: options.verboseNetwork ? announced(options.fetchImpl ?? fetch) : options.fetchImpl ?? fetch,
+  });
 
   const rawFindings = [
     ...detectSecrets(files),
-    ...detectSupabaseRls(files),
+    ...detectClientServiceKey(files),
+    ...database.findings.map((f) => ({ ...f, category: "rls-auth" })),
+    ...access.findings.map((f) => ({ ...f, category: f.ruleId === "STRIPE-RAW-BODY" ? "payments" : "rls-auth" })),
     ...detectPythonSecurity(files),
-    ...detectNextAndStripe(files),
-    ...osvFindings,
-  ];
+    ...detectWebHardening(files),
+    ...packages.results.map(packageFinding),
+  ].map((f) => ({ ...f, confirmed: f.confirmed !== false, severity: f.confirmed === false && f.severity === "critical" ? "high" : f.severity }));
 
-  const sevRank = { critical: 0, high: 1, medium: 2, low: 3 };
-  rawFindings.sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
+  rawFindings.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || Number(b.confirmed) - Number(a.confirmed));
 
-  let ignoredCount = 0;
+  let ignoredCount = packages.ignored.length;
   const active = [];
   for (const f of rawFindings) {
-    const ig = isFindingIgnored(f, ignoreEntries, fileMap.get(f.path));
+    // The package check already took ignored advisories out, one id at a time.
+    const ig = f.package ? { ignored: false } : isFindingIgnored(f, ignoreEntries, fileMap.get(f.path));
     if (ig.ignored) {
       ignoredCount += 1;
     } else {
@@ -666,7 +521,7 @@ export async function checkLocalRepo(options = {}) {
   const unpatchableCriticalFindingIds = [];
 
   for (const f of active) {
-    const anchor = f.tableName ? f.tableName : `${f.path}${f.line ? `:${f.line}` : ""}`;
+    const anchor = f.package ? `${f.package.name}@${f.package.version}:${f.path}` : f.tableName ? `${f.schema === "public" ? "" : `${f.schema}.`}${f.tableName}${f.policyName ? `:${f.policyName}` : ""}` : `${f.path}${f.line ? `:${f.line}` : ""}`;
     const findingId = `${f.ruleId.toLowerCase()}:${anchor}`;
     const patch = includePatches ? buildPatchForFinding(f, findingId, files, fileMap, timestampSlug) : null;
 
@@ -680,10 +535,12 @@ export async function checkLocalRepo(options = {}) {
       findingId,
       ruleId: f.ruleId,
       severity: f.severity,
+      confirmed: f.confirmed,
       category: f.category,
       path: f.path,
       line: f.line ?? null,
       message: f.message,
+      ...(f.package ? { package: f.package } : {}),
       patchId: patch?.patchId ?? null,
       autoApplySafe: patch ? patch.autoApplySafe : false,
       requiresHumanApproval: patch ? patch.requiresHumanApproval : true,
@@ -695,7 +552,14 @@ export async function checkLocalRepo(options = {}) {
 
   const hasBlocker = findings.some((f) => f.severity === "critical" || f.severity === "high");
   const missingFiles = !files.length || (fileCoverage && (fileCoverage.unreadableDirs > 0 || fileCoverage.read !== fileCoverage.listed));
-  const incomplete = Boolean(missingFiles || (!options.offline && checked < rawDeps.length));
+  const gaps = options.offline ? [] : packageGaps(packages);
+  const incomplete = Boolean(missingFiles || gaps.length || database.failed);
+  const notes = [
+    ...(!files.length ? ["We found no files to check."] : missingFiles ? [`We read ${fileCoverage.read} of ${fileCoverage.listed} files${fileCoverage.unreadableDirs ? ` and couldn't open ${fileCoverage.unreadableDirs} folders` : ""}.`] : []),
+    ...gaps,
+    ...database.notes,
+    ...(access.unsure.length ? [`We couldn't follow the login check in ${access.unsure.length === 1 ? "one place" : `${access.unsure.length} places`}: ${access.unsure.slice(0, 5).map((u) => `${u.path} (${u.name})`).join(", ")}${access.unsure.length > 5 ? " and more" : ""}.`] : []),
+  ];
   const verdict = hasBlocker ? "block" : incomplete ? "error" : findings.length > 0 ? "warn" : "pass";
   const exitCode = hasBlocker ? 1 : incomplete ? 3 : findings.length > 0 ? 2 : 0;
 
@@ -706,11 +570,15 @@ export async function checkLocalRepo(options = {}) {
     repoName,
     filesScanned: files.length,
     fileCoverage,
-    packagesChecked: checked,
-    packagesListed: rawDeps.length,
-    advisoryStatus: options.offline ? "offline" : checked === rawDeps.length ? "complete" : "partial",
+    packagesChecked: packages.checkedCount,
+    packagesListed: packages.listedCount,
+    advisoryStatus: options.offline ? "offline" : gaps.length ? "partial" : "complete",
     coverageStatus: incomplete ? "incomplete" : !fileCoverage ? "provided_files" : options.offline ? "offline" : "full",
+    notes,
     findings,
+    developmentOnly: packages.developmentOnly.map((p) => ({ name: p.name, version: p.version, severity: p.severity, path: p.file, advisories: p.advisories.length })),
+    database: database.summary,
+    access: { entryPoints: access.entryPoints, checkedInCode: access.checkedInCode, behindSiteLogin: access.behindSiteLogin, unsure: access.unsure },
     patches,
     unpatchableCriticalFindingIds,
     probeHints,

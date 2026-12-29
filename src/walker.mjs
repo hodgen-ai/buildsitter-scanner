@@ -17,6 +17,7 @@ const IGNORED_DIRS = new Set([
   ".cache",
   ".venv",
   "venv",
+  "site-packages",
   "__pycache__",
   ".pytest_cache",
   ".mypy_cache",
@@ -36,7 +37,7 @@ const BINARY_EXTS = new Set([
 ]);
 
 const INSPECTABLE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|sql|vue|svelte|astro|html|htm|toml|yaml|yml|json|go|rs|tf|env)$/i;
-const INSPECTABLE_BASENAME_RE = /^(?:\.(?:buildsitter|buildrig)ignore|package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lock|pyproject\.toml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|go\.mod|Cargo\.lock|vercel\.json|wrangler\.toml|next\.config\.[cm]?[jt]s|\.env(?:\.[^/]+)?)$/i;
+const INSPECTABLE_BASENAME_RE = /^(?:\.(?:buildsitter|buildrig)ignore|package\.json|pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lock|pyproject\.toml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|go\.mod|Cargo\.lock|vercel\.json|wrangler\.toml|next\.config\.[cm]?[jt]s|\.env(?:\.[^/]+)?)$/i;
 
 function runGit(cwd, args) {
   try {
@@ -267,6 +268,8 @@ export function discoverLocalRepos({ baseDir = process.cwd(), activeDays = 30, i
     if (cutoffMs && pushedMs > 0 && pushedMs < cutoffMs) continue;
 
     const remoteUrl = runGit(repoPath, ["remote", "get-url", "origin"]) || null;
+    // Working copies made with `git worktree` share one repository.
+    const commonDir = runGit(repoPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) || repoPath;
     const branch = runGit(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]) || "main";
     let language = null;
     if (fs.existsSync(path.join(repoPath, "tsconfig.json"))) language = "TypeScript";
@@ -283,6 +286,8 @@ export function discoverLocalRepos({ baseDir = process.cwd(), activeDays = 30, i
       language,
       pushedAt: lastCommitIso || null,
       remoteUrl,
+      commonDir,
+      isWorktree: fs.statSync(path.join(repoPath, ".git")).isFile(),
     });
   }
 

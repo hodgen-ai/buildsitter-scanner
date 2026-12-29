@@ -1,16 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { databaseQuery } from "./database-live.mjs";
 import { formatBuildsitterIgnoreLine } from "./ignore.mjs";
 import { probeLiveUrl } from "./probe.mjs";
 import { getRuleGuide, listRuleGuides } from "./rules.mjs";
 import { checkLocalRepo } from "./scanner.mjs";
+import { walkLocalRepo } from "./walker.mjs";
 
 export const STDIO_MCP_TOOLS = [
   {
     name: "check_repo",
     description:
-      "Scan a local repository directly on disk via rootPath (zero LLM token burn, <3s offline static security rules + optional OSV runtime lockfile advisories) and return compact findings, probeHints, and deterministic line-anchored patches.",
+      "Check a local project on disk via rootPath: code, migration files and installed package versions. Each finding says whether it is confirmed. If database.query is in the reply, run that read-only query on the project's own Supabase database and call again with databaseResult. Until then, describe database findings as not confirmed.",
     inputSchema: {
       type: "object",
       properties: {
@@ -18,6 +20,7 @@ export const STDIO_MCP_TOOLS = [
         includePatches: { type: "boolean", default: true },
         maxPatches: { type: "integer", default: 20 },
         offline: { type: "boolean", default: false },
+        databaseResult: { type: "string", description: "The result of running database.query, exactly as the database returned it." },
       },
     },
   },
@@ -81,7 +84,7 @@ export async function handleLocalMcpRpc(rpc) {
       result: {
         protocolVersion,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "buildsitter-local-mcp", version: "5.1.0" },
+        serverInfo: { name: "buildsitter-local-mcp", version: "5.2.0" },
         instructions:
           "Buildsitter local stdio MCP reads rootPath directly off disk with zero token burn. Run check_repo, apply ONLY autoApplySafe=true patches via `buildsitter apply --safe --json`, pause for human approval on requiresHumanApproval=true items, and verify live with probe_live_url. NEVER call add_ignore_rule without explicit human confirmation.",
       },
@@ -102,7 +105,11 @@ export async function handleLocalMcpRpc(rpc) {
           includePatches: args.includePatches !== false,
           maxPatches: typeof args.maxPatches === "number" ? args.maxPatches : 20,
           offline: Boolean(args.offline),
+          databaseResult: args.databaseResult === undefined || typeof args.databaseResult === "string" ? args.databaseResult : JSON.stringify(args.databaseResult),
         });
+        if (res.database.status !== "ok" && res.database.status !== "none") {
+          res.database.query = databaseQuery(walkLocalRepo(args.rootPath || process.cwd()).files);
+        }
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] } };
       }
 

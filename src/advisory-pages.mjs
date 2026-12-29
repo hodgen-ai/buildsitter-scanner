@@ -4,11 +4,12 @@
  * @template {{ecosystem:string, name:string, version:string}} T
  * @param {T[]} deps
  * @param {typeof fetch} fetchImpl
- * @returns {Promise<Array<{dep:T, ids:Set<string>, complete:boolean}>>}
+ * @param {{timeoutMs?:number}} [options]
+ * @returns {Promise<Array<{dep:T, ids:Set<string>, modified:Map<string,string>, complete:boolean}>>}
  */
-export async function queryAdvisories(deps, fetchImpl) {
-  const rows = deps.map(dep => ({ dep, ids: new Set(), complete: false, tokens: new Set(), token: "" }));
-  const signal = AbortSignal.timeout(10_000);
+export async function queryAdvisories(deps, fetchImpl, { timeoutMs = 10_000 } = {}) {
+  const rows = deps.map(dep => ({ dep, ids: new Set(), modified: new Map(), complete: false, tokens: new Set(), token: "" }));
+  const signal = AbortSignal.timeout(timeoutMs);
   const batchSize = 250;
   let next = 0;
   async function worker() {
@@ -34,7 +35,10 @@ export async function queryAdvisories(deps, fetchImpl) {
             if (!result || typeof result !== "object" || Array.isArray(result) || "error" in result) return false;
             const matches = result.vulns === undefined ? [] : result.vulns;
             if (!Array.isArray(matches) || !matches.every(v => typeof v?.id === "string" && v.id.trim())) return false;
-            for (const match of matches) row.ids.add(match.id);
+            for (const match of matches) {
+              row.ids.add(match.id);
+              if (typeof match.modified === "string") row.modified.set(match.id, match.modified);
+            }
             const token = result.next_page_token;
             if (token === undefined || token === "") {
               row.complete = true;
