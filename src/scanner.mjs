@@ -231,7 +231,47 @@ function detectPythonSecurity(files) {
       });
     }
 
-    const sqliMatch = /\.execute\s*\(\s*f["'][^"']*(?:SELECT|INSERT|UPDATE|DELETE)\b[^"']*\{/i.exec(f.content);
+    const isSafeStaticPySqlFString = (src, execIndex, quote, bodyStart) => {
+      let end = -1;
+      if (quote.length === 3) {
+        end = src.indexOf(quote, bodyStart);
+      } else {
+        for (let i = bodyStart; i < src.length; i += 1) {
+          if (src[i] === "\\") { i += 1; continue; }
+          if (src[i] === quote) { end = i; break; }
+        }
+      }
+      if (end < 0) return false;
+      const body = src.slice(bodyStart, end).replace(/\{\{|\}\}/g, "");
+      if (!/\b(?:SELECT|INSERT|UPDATE|DELETE)\b/i.test(body)) return true;
+      const exprs = [...body.matchAll(/\{([^{}]+)\}/g)].map((em) => em[1].trim());
+      if (exprs.length === 0) return true;
+      const prefix = src.slice(0, execIndex);
+      const staticStrRx = /^(?:[rR])?(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')$/;
+      const placeholderJoinRx = /^["']\s*,\s*["']\.join\s*\(\s*(?:\[\s*["'](?:\?|%s)["']\s*\]\s*\*\s*[^)]+|["'](?:\?|%s)["']\s+for\s+[^)]+)\)$/;
+      for (const expr of exprs) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr)) return false;
+        const assignRx = new RegExp(`^\\s*${expr}\\s*(?::[^=\\n]+)?(?:\\+=|=(?!=))\\s*(.+)$`, "gm");
+        const rhsList = [];
+        let am;
+        while ((am = assignRx.exec(prefix)) !== null) rhsList.push(am[1].trim());
+        if (rhsList.length === 0) return false;
+        for (const rhs of rhsList) {
+          if (!staticStrRx.test(rhs) && !placeholderJoinRx.test(rhs)) return false;
+        }
+      }
+      return true;
+    };
+
+    const sqliRx = /\.execute\s*\(\s*[rRfF]*f("""|'''|"|')/gi;
+    let sqliMatch = null;
+    let sm;
+    while ((sm = sqliRx.exec(f.content)) !== null) {
+      const bodyStart = sm.index + sm[0].length;
+      if (isSafeStaticPySqlFString(f.content, sm.index, sm[1], bodyStart)) continue;
+      sqliMatch = sm;
+      break;
+    }
     if (sqliMatch) {
       findings.push({
         ruleId: "PY-SQL-INJECTION",
@@ -298,7 +338,7 @@ function detectSecrets(files) {
       pat.rx.lastIndex = 0;
       const m = pat.rx.exec(f.content);
       if (m) {
-        if (/example|placeholder|changeme|dummy|test_key|xxxx/i.test(m[0])) continue;
+        if (/(?:example|placeholder|changeme|dummy|your[_-]|test[_-]?key|stand[_-]?in|fake[_-]?key|stub[_-]?key|mock[_-]?key|redacted|xxxx|\*\*\*|0{6,}$)/i.test(m[0])) continue;
         findings.push({
           ruleId: pat.ruleId,
           severity: "critical",
