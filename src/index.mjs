@@ -1,8 +1,10 @@
 export { databaseQuery, readDatabaseResult } from "./database-live.mjs";
 export {
+  applySafeAuthHardening,
   checkSupabaseHardeningFiles,
   collectLiveSupabasePosture,
   liveSupabaseFindings,
+  planSafeAuthHardening,
   readSupabasePosture,
   summarizeSupabaseChecklist,
   SUPABASE_POSTURE_FORMAT,

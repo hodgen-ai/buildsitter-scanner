@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   applyLocalPatches,
+  applySafeAuthHardening,
   checkLocalRepo,
   collectLiveSupabasePosture,
   databaseQuery,
@@ -15,6 +16,7 @@ import {
   listProjects,
   listRuleGuides,
   liveSupabaseFindings,
+  planSafeAuthHardening,
   probeLiveUrl,
   startStdioMcpServer,
   summarizeSupabaseChecklist,
@@ -52,6 +54,7 @@ Commands:
 
   buildsitter supabase [ref|--all]        Read-only Supabase 5-minute security checks (Auth, MFA, Advisor, SSL)
     --json                             Emit secret-free buildsitter-supabase-1 JSON for --supabase or web UI
+    --harden-safe [--apply]            Preview (default dry-run) or apply zero-lockout Auth defaults with readback receipt
 
   buildsitter apply [patchId...] [flags]  Apply deterministic patches atomically (defaults to --dry-run)
     --safe                             Apply all autoApplySafe=true patches (skips human-gated cleanly, exit 0)
@@ -249,8 +252,36 @@ async function main() {
     const all = hasFlag(rest, "--all") || !pos[0];
     const projectRef = all ? undefined : pos[0];
     const jsonOut = hasFlag(rest, "--json");
+    const hardenSafe = hasFlag(rest, "--harden-safe");
+    const applyFlag = hasFlag(rest, "--apply");
     const tokenPath = path.join(os.homedir(), ".supabase", "access-token");
     const accessToken = (process.env.SUPABASE_ACCESS_TOKEN || (fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, "utf8") : "")).trim();
+    if (hardenSafe) {
+      const receipt = await applySafeAuthHardening({
+        projectRef,
+        accessToken,
+        dryRun: !applyFlag,
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify(receipt, null, 2));
+        return;
+      }
+      console.log(
+        `\nSupabase Safe Auth Hardening (${receipt.applied ? "APPLIED + VERIFIED" : "DRY RUN"}) | ${receipt.project_name || receipt.project_ref} (${receipt.project_ref})`,
+      );
+      if (receipt.planned_changes.length === 0) {
+        console.log("  Already meets all zero-lockout Auth defaults.");
+      } else {
+        for (const ch of receipt.planned_changes) {
+          console.log(`  - ${ch.field}: ${String(ch.from)} -> ${String(ch.to)}`);
+        }
+        if (!receipt.applied) {
+          console.log(`  Re-run with --apply to write these changes and verify readback.`);
+        }
+      }
+      for (const sk of receipt.skipped) console.log(`  Note: ${sk}`);
+      return;
+    }
     const result = await collectLiveSupabasePosture({ projectRef, accessToken });
     if (jsonOut) {
       console.log(JSON.stringify(result, null, 2));
@@ -266,6 +297,10 @@ async function main() {
       if (findings.length) {
         console.log(`  Findings (${findings.length}):`);
         for (const f of findings) console.log(`    - [${f.severity.toUpperCase()}] ${f.ruleId}: ${f.message}`);
+      }
+      const plan = planSafeAuthHardening(p);
+      if (plan.changes.length) {
+        console.log(`  Zero-lockout hardening ready: buildsitter supabase ${p.project_ref} --harden-safe --apply`);
       }
     }
     return;

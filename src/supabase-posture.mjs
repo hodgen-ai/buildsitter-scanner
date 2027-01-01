@@ -674,3 +674,109 @@ export function summarizeSupabaseChecklist(posture) {
     },
   ];
 }
+
+/**
+ * Pure zero-lockout Auth hardening planner (Phase 0.5 recipe).
+ * Only plans changes that never lock out existing users:
+ * - Enable HIBP leaked-password protection (applies only on new sign-ups / resets / changes)
+ * - Raise password_min_length to 10 (applies only on new sign-ups / resets / changes)
+ * - Enable all 7 security notification emails ONLY when custom SMTP is configured
+ * Never auto-changes disable_signup, CAPTCHA, DB SSL, or legacy API keys.
+ */
+export function planSafeAuthHardening(posture, { minPasswordLength = 10 } = {}) {
+  const a = posture?.auth ?? {};
+  const emailActive = a.email_enabled !== false;
+  const patch = {};
+  const changes = [];
+  const skipped = [];
+
+  if (emailActive && a.password_hibp_enabled === false) {
+    patch.password_hibp_enabled = true;
+    changes.push({ field: "password_hibp_enabled", from: false, to: true });
+  }
+  if (emailActive && typeof a.password_min_length === "number" && a.password_min_length < minPasswordLength) {
+    patch.password_min_length = minPasswordLength;
+    changes.push({ field: "password_min_length", from: a.password_min_length, to: minPasswordLength });
+  }
+  if (a.security_notifications_enabled_count !== null && a.security_notifications_enabled_count < NOTIFICATION_KEYS.length) {
+    if (a.custom_smtp === true) {
+      for (const k of NOTIFICATION_KEYS) patch[k] = true;
+      changes.push({
+        field: "mailer_notifications_*_enabled",
+        from: `${a.security_notifications_enabled_count}/${NOTIFICATION_KEYS.length}`,
+        to: `${NOTIFICATION_KEYS.length}/${NOTIFICATION_KEYS.length}`,
+      });
+    } else {
+      skipped.push("Skipped security notification emails because custom SMTP is not configured.");
+    }
+  }
+
+  return {
+    project_ref: posture?.project_ref ?? "",
+    project_name: posture?.project_name ?? null,
+    patch,
+    changes,
+    skipped,
+  };
+}
+
+/**
+ * Guarded Supabase Auth hardening executor with mandatory before/after readback receipt.
+ * Defaults to dryRun = true; only sends PATCH when dryRun === false.
+ */
+export async function applySafeAuthHardening({
+  projectRef,
+  accessToken,
+  dryRun = true,
+  minPasswordLength = 10,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  if (!projectRef) throw new Error("Provide a specific Supabase project ref for --harden-safe.");
+  const token = String(accessToken ?? "").trim();
+  if (!token) throw new Error("Set SUPABASE_ACCESS_TOKEN or run `supabase login` first.");
+
+  const before = await collectLiveSupabasePosture({ projectRef, accessToken: token, fetchImpl });
+  const plan = planSafeAuthHardening(before, { minPasswordLength });
+
+  if (dryRun || plan.changes.length === 0) {
+    return {
+      format: "buildsitter-supabase-hardening-1",
+      applied: false,
+      dry_run: Boolean(dryRun),
+      checked_at: new Date().toISOString(),
+      project_ref: before.project_ref,
+      project_name: before.project_name,
+      planned_changes: plan.changes,
+      skipped: plan.skipped,
+      before: before.auth,
+      after: before.auth,
+    };
+  }
+
+  const res = await fetchImpl(`https://api.supabase.com/v1/projects/${encodeURIComponent(projectRef)}/config/auth`, {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(plan.patch),
+  });
+  if (!res.ok) {
+    throw new Error(`Supabase Auth PATCH failed (${res.status}).`);
+  }
+
+  const after = await collectLiveSupabasePosture({ projectRef, accessToken: token, fetchImpl });
+  return {
+    format: "buildsitter-supabase-hardening-1",
+    applied: true,
+    dry_run: false,
+    checked_at: new Date().toISOString(),
+    project_ref: after.project_ref,
+    project_name: after.project_name,
+    planned_changes: plan.changes,
+    skipped: plan.skipped,
+    before: before.auth,
+    after: after.auth,
+  };
+}
