@@ -248,13 +248,18 @@ function comparesSecret(project, node) {
     for (const id of (m[1] ?? m[2] ?? m[3]).replace(/[\w$]+\s*(?::[^,=]+)?=\s*process\s*\.\s*env/g, "").match(/[\w$]+/g) ?? []) sent.add(id);
   }
   const uses = (names, text) => [...names].some((n) => new RegExp(word(n)).test(text));
-  for (let pass = 0; pass < 3; pass++) for (const m of node.code.matchAll(/(?:const|let|var)\s+(\{[^}]*\}|[\w$]+)[^=;]*=(?=\s*([^;\n]+))/g)) {
+  for (let pass = 0; pass < 3; pass++) for (const m of node.masked.matchAll(/(?:const|let|var)\s+(\{[^}]*\}|[\w$]+)[^=;]*=\s*([^;\n]+)/g)) {
     const kept = m[1].match(/[\w$]+/g) ?? [];
-    if ((source.test(m[2]) || uses(secrets, m[2])) && !/createClient|\bnew\s+[\w$.]*[A-Z]/.test(m[2])) kept.forEach((n) => secrets.add(n));
-    else if (/\b(?:cookies|headers)\s*\(\s*\)/.test(m[2]) || uses(sent, m[2])) kept.forEach((n) => sent.add(n));
+    const rawDecl = node.code.slice(m.index, m.index + m[0].length);
+    const eqAt = rawDecl.indexOf("=");
+    const rawRhs = eqAt >= 0 ? rawDecl.slice(eqAt + 1) : m[2];
+    const maskedRhs = m[2];
+    if ((source.test(rawRhs) || uses(secrets, maskedRhs)) && !/createClient|\bnew\s+[\w$.]*[A-Z]/.test(maskedRhs)) kept.forEach((n) => secrets.add(n));
+    else if (/\b(?:cookies|headers)\s*\(\s*\)/.test(maskedRhs) || uses(sent, maskedRhs)) kept.forEach((n) => sent.add(n));
   }
   for (const m of node.code.matchAll(/\[([^\]]*)\]\s*\.\s*(?:some|find)\s*\(\s*\(?\s*([\w$]+)/g)) if (source.test(m[1]) || uses(secrets, m[1])) secrets.add(m[2]);
-  const secret = (text) => source.test(text) || uses(secrets, text), given = (text) => uses(sent, text);
+  const maskedText = (text) => strip(text).masked;
+  const secret = (text) => source.test(text) || uses(secrets, maskedText(text)), given = (text) => uses(sent, maskedText(text));
   return comparisons(node).some((sides) => {
     // A sign-in return trip compares the state it was sent with the one in the cookie.
     if (sides.operator && /\bcookie/i.test(node.masked) && sides.some((s) => /\bstate\b/i.test(s))) return true;
@@ -315,12 +320,20 @@ function checksDirectly(project, node) {
 /** Is the answer from the call at `index` used to turn someone away? */
 function actedOn(node, index) {
   const before = node.masked.slice(Math.max(0, index - 200), index), after = node.masked.slice(index);
-  if (/\bif\s*\([^;{]*$/.test(before) || /\breturn\s+(?:await\s+)?[^;{}]*$/.test(before)) return true;
+  if (/\bif\s*\((?:[^;{}()]|\([^;{}()]*\))*$/.test(before) || /\breturn\s+(?:await\s+)?[^;{}\n]*$/.test(before)) return true;
   if (/^[\w$.]+\s*\([^;]*?\)\s*(?:\)\s*)*(?:\.catch\([^;]*?\)\s*)?(?:\?|&&|\|\||\)\s*(?:\{|return|throw))/.test(after)) return true;
-  const kept = /(?:const|let|var)\s+(\{[^;]*\}|\[[^;]*\]|[\w$]+)\s*(?::[^=;]+)?=\s*[^;]*$/.exec(before) ?? /(?:^|[;{}\s])([\w$]+)\s*=\s*[^;=]*$/.exec(before);
+  const kept = /(?:const|let|var)\s+(\{(?:[^{};]|\{[^{};]*\})*\}|\[[^;[\]]*\]|[\w$]+)\s*(?::[^=;]+)?=\s*[^;=]*$/.exec(before) ?? /(?:^|[;{}\s])([\w$]+)\s*=\s*[^;=]*$/.exec(before);
   if (!kept) return false;
-  const all = kept[1].match(/[\w$]+/g) ?? [], names = all.length > 2 ? all.filter((n) => !/^(?:data|error|await)$/.test(n)) : all;
-  return names.some((n) => {
+  const all = kept[1].match(/[\w$]+/g) ?? [], baseNames = all.length > 2 ? all.filter((n) => !/^(?:data|error|await)$/.test(n)) : all;
+  const names = new Set(baseNames);
+  for (const n of baseNames) {
+    const w = word(n);
+    // Follow one direct alias such as `const userId = user?.id;` (excludes fallbacks like `?? "guest"`).
+    for (const alias of after.slice(0, 600).matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+([\w$]+)\s*(?::[^=;]+)?=\s*${w}(?:\s*\??\.\s*[\w$]+)*\s*(?:;|(?=\r?\n|$))`, "g"))) {
+      names.add(alias[1]);
+    }
+  }
+  return [...names].some((n) => {
     const w = word(n);
     // `if (!user) return`, `if (denied) throw`, or `user ? work : refuse`. A fallback such as `user ?? "guest"` turns nobody away.
     return new RegExp(String.raw`\bif\s*\([^{;]*${w}[^{;]*\)\s*\{?[\s\S]{0,400}?\b(?:return|throw|redirect|notFound|continue)\b`).test(after)
@@ -431,7 +444,7 @@ function writes(project, node) {
   let limited = false;
   while (queue.length && seen.size < 400) {
     const [n, hops] = queue.shift(), next = [...project.mentions(n)].filter((m) => m.target.masked);
-    limited ||= /honeypot|turnstile|captcha|rate_?limit|throttle|limit_?hit/i.test(n.code);
+    limited ||= /honeypot|turnstile|captcha|rate_?limit|throttle|limit_?hit|\bstatus\s*(?:\(\s*429\s*\)|:\s*429\b)/i.test(n.code);
     changes.push(...changesIn(project, n, new Set(next.filter((m) => /\/rest\/v1\b/.test(m.target.code)).map((m) => m.name))));
     if (hops < 4) for (const { name, target } of next) {
       if (seen.has(target)) continue;

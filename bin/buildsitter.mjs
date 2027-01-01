@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   applyLocalPatches,
   checkLocalRepo,
+  collectLiveSupabasePosture,
   databaseQuery,
   discoverLocalRepos,
   formatBuildsitterIgnoreLine,
@@ -12,13 +14,15 @@ import {
   listExitCode,
   listProjects,
   listRuleGuides,
+  liveSupabaseFindings,
   probeLiveUrl,
   startStdioMcpServer,
+  summarizeSupabaseChecklist,
   toSarif210,
   walkLocalRepo,
 } from "../src/index.mjs";
 
-const VERSION = "5.2.0";
+const VERSION = "5.3.0";
 
 function printHelp() {
   console.log(`Buildsitter CLI v${VERSION} (MIT) - Local-first deterministic security & live verification
@@ -31,6 +35,7 @@ Commands:
     --no-patches                       Omit patches array
     --max-patches <n>                  Cap returned patches (default: 20)
     --database <file|->                Use the result of the live database query (- reads standard input)
+    --supabase <file|->                Use the result of \`buildsitter supabase <ref> --json\` (- reads stdin)
     --offline                          Make no network requests
     --verbose-network                  Print each request to stderr. Package names and versions go to OSV.dev.
                                        If something matches, CISA's public list is downloaded too
@@ -44,6 +49,9 @@ Commands:
 
   buildsitter database [path]             Print a read-only query for your Supabase SQL editor
                                        Save its result, then run: buildsitter check --database <file>
+
+  buildsitter supabase [ref|--all]        Read-only Supabase 5-minute security checks (Auth, MFA, Advisor, SSL)
+    --json                             Emit secret-free buildsitter-supabase-1 JSON for --supabase or web UI
 
   buildsitter apply [patchId...] [flags]  Apply deterministic patches atomically (defaults to --dry-run)
     --safe                             Apply all autoApplySafe=true patches (skips human-gated cleanly, exit 0)
@@ -178,7 +186,7 @@ async function main() {
   }
 
   if (cmd === "check") {
-    const pos = positionalArgs(rest, ["--format", "--max-patches", "--database"]);
+    const pos = positionalArgs(rest, ["--format", "--max-patches", "--database", "--supabase"]);
     const targetPath = pos[0] || process.cwd();
     const format = hasFlag(rest, "--json") ? "json" : (getFlagValue(rest, "--format") || "text").toLowerCase();
     const includePatches = !hasFlag(rest, "--no-patches");
@@ -189,10 +197,14 @@ async function main() {
 
     const databaseFile = getFlagValue(rest, "--database");
     if (hasFlag(rest, "--database") && !databaseFile) throw new Error("--database needs the file that holds the query result, or - for standard input.");
+    const supabaseFile = getFlagValue(rest, "--supabase");
+    if (hasFlag(rest, "--supabase") && !supabaseFile) throw new Error("--supabase needs the file that holds the posture JSON, or - for standard input.");
+    if (databaseFile === "-" && supabaseFile === "-") throw new Error("Only one of --database or --supabase may read from standard input (-).");
 
     const res = await checkLocalRepo({
       rootPath: targetPath,
       ...(databaseFile ? { databaseResult: fs.readFileSync(databaseFile === "-" ? 0 : databaseFile, "utf8") } : {}),
+      ...(supabaseFile ? { supabaseResult: fs.readFileSync(supabaseFile === "-" ? 0 : supabaseFile, "utf8") } : {}),
       includePatches,
       maxPatches: Number.isFinite(maxPatches) ? maxPatches : 20,
       offline,
@@ -229,6 +241,33 @@ async function main() {
 
   if (cmd === "database") {
     console.log(databaseQuery(walkLocalRepo(positionalArgs(rest)[0] || process.cwd()).files));
+    return;
+  }
+
+  if (cmd === "supabase") {
+    const pos = positionalArgs(rest);
+    const all = hasFlag(rest, "--all") || !pos[0];
+    const projectRef = all ? undefined : pos[0];
+    const jsonOut = hasFlag(rest, "--json");
+    const tokenPath = path.join(os.homedir(), ".supabase", "access-token");
+    const accessToken = (process.env.SUPABASE_ACCESS_TOKEN || (fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, "utf8") : "")).trim();
+    const result = await collectLiveSupabasePosture({ projectRef, accessToken });
+    if (jsonOut) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    const items = Array.isArray(result) ? result : [result];
+    for (const p of items) {
+      console.log(`\nSupabase 5-Minute Security Check | ${p.project_name || p.project_ref} (${p.project_ref})`);
+      for (const row of summarizeSupabaseChecklist(p)) {
+        console.log(`  [${row.status.toUpperCase().padEnd(4)}] ${row.label}: ${row.detail}`);
+      }
+      const findings = liveSupabaseFindings(p);
+      if (findings.length) {
+        console.log(`  Findings (${findings.length}):`);
+        for (const f of findings) console.log(`    - [${f.severity.toUpperCase()}] ${f.ruleId}: ${f.message}`);
+      }
+    }
     return;
   }
 

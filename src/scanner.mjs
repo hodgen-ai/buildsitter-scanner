@@ -5,6 +5,12 @@ import { SEVERITY_RANK } from "./attention.mjs";
 import { liveDatabaseFindings, readDatabaseResult, databaseFingerprint } from "./database-live.mjs";
 import { checkDatabaseFiles, protectTableSql, tablesInFiles } from "./database.mjs";
 import { checkPackages, packageGaps } from "./packages.mjs";
+import {
+  checkSupabaseHardeningFiles,
+  liveSupabaseFindings,
+  readSupabasePosture,
+  summarizeSupabaseChecklist,
+} from "./supabase-posture.mjs";
 import { walkLocalRepo } from "./walker.mjs";
 
 export const EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -73,7 +79,26 @@ function detectClientServiceKey(files) {
 function detectWebHardening(files) {
   const findings = [];
   for (const f of files) {
-    if (isTestOrFixturePath(f.path) || !/\.(?:ts|tsx|js|jsx|mjs)$/i.test(f.path)) continue;
+    if (isTestOrFixturePath(f.path)) continue;
+
+    if (/(^|\/)(package|vercel|manifest|deno|turbo)\.json$/i.test(f.path)) {
+      try {
+        JSON.parse(f.content);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Invalid JSON";
+        findings.push({
+          ruleId: "CODE-SYNTAX-ERROR",
+          severity: "high",
+          category: "headers-config",
+          path: f.path,
+          line: 1,
+          message: `Invalid JSON in manifest ${f.path}: ${msg}`,
+        });
+      }
+      continue;
+    }
+
+    if (!/\.(?:ts|tsx|js|jsx|mjs)$/i.test(f.path)) continue;
 
     const httpScriptMatch = /<script\b[^>]*\bsrc\s*=\s*["']http:\/\/(?!localhost\b|127\.0\.0\.1\b)[^"']+["']/i.exec(f.content);
     if (httpScriptMatch) {
@@ -111,6 +136,39 @@ function detectWebHardening(files) {
         line: lineOfIndex(f.content, idx >= 0 ? idx : 0),
         message: "Wildcard CORS Access-Control-Allow-Origin: * paired with Access-Control-Allow-Credentials: true.",
       });
+    }
+
+    if (/(^|\/)(?:(?:src\/)?(?:app\/.*\/route|pages\/api\/.*|middleware|proxy)|api\/.*)\.[cm]?[jt]sx?$/i.test(f.path)) {
+      const failOpenIf =
+        /\bif\s*\(\s*process\.env\.([A-Z0-9_]*(?:SECRET|TOKEN|PASS|PASSWORD|PASSCODE|API_KEY|AUTH_KEY|SIGNING_KEY))\s*&&\s*[^)\n]{1,180}(?:!==|!=)/.exec(
+          f.content,
+        );
+      const bearerUndef = /(!==|!=|===|==)\s*\x60Bearer\s+\$\{\s*process\.env\.([A-Z0-9_]+)\s*\}\x60/.exec(f.content);
+      if (failOpenIf && !new RegExp(`!\\s*process\\.env\\.${failOpenIf[1]}\\b`).test(f.content)) {
+        findings.push({
+          ruleId: "AUTH-FAIL-OPEN-SECRET",
+          severity: "high",
+          category: "rls-auth",
+          path: f.path,
+          line: lineOfIndex(f.content, failOpenIf.index),
+          message: `Fail-open secret check: skips auth when process.env.${failOpenIf[1]} is unset. Reject when missing.`,
+        });
+      } else if (bearerUndef) {
+        const op = bearerUndef[1];
+        const envVar = bearerUndef[2];
+        const hasNegated = new RegExp(`!\\s*process\\.env\\.${envVar}\\b`).test(f.content);
+        const hasTruthyAllow = (op === "===" || op === "==") && new RegExp(`process\\.env\\.${envVar}\\s*&&`).test(f.content);
+        if (!hasNegated && !hasTruthyAllow) {
+          findings.push({
+            ruleId: "AUTH-FAIL-OPEN-SECRET",
+            severity: "high",
+            category: "rls-auth",
+            path: f.path,
+            line: lineOfIndex(f.content, bearerUndef.index),
+            message: `Fail-open Bearer template: compares against "Bearer undefined" when process.env.${envVar} is unset. Reject when missing.`,
+          });
+        }
+      }
     }
   }
   return findings;
@@ -160,7 +218,8 @@ function detectPythonSecurity(files) {
       });
     }
 
-    const shellMatch = /\bsubprocess\.(?:run|Popen|call|check_output)\s*\([^)\n]*\bshell\s*=\s*True\b/.exec(f.content);
+    const isOfflineTool = /(^|\/)(?:scripts|tools)\/[^/]+\.py$/i.test(f.path);
+    const shellMatch = !isOfflineTool && /\bsubprocess\.(?:run|Popen|call|check_output)\s*\([^)\n]*\bshell\s*=\s*True\b/.exec(f.content);
     if (shellMatch) {
       findings.push({
         ruleId: "PY-SUBPROCESS-SHELL",
@@ -210,6 +269,7 @@ const SECRET_PATTERNS = [
   { ruleId: "SECRET-ANTHROPIC", rx: /\bsk-ant-api03-[A-Za-z0-9_-]{24,}\b/g, msg: "Hardcoded Anthropic API key detected. Rotate and move to server env." },
   { ruleId: "SECRET-OPENAI", rx: /\bsk-proj-[A-Za-z0-9_-]{32,}\b/g, msg: "Hardcoded OpenAI API key detected. Rotate and move to server env." },
   { ruleId: "SECRET-AWS-KEY", rx: /\bAKIA[0-9A-Z]{16}\b/g, msg: "Hardcoded AWS access key ID detected. Rotate in IAM immediately." },
+  { ruleId: "SECRET-SHOPIFY", rx: /\b(?:shpat|shpss|shpca|shppa)_[a-fA-F0-9]{32,}\b/g, msg: "Hardcoded Shopify API token or client secret detected. Remove from source control and rotate in Shopify immediately." },
   { ruleId: "SECRET-GITHUB", rx: /\b(?:ghp|gho|ghs)_[A-Za-z0-9]{30,}\b/g, msg: "Hardcoded GitHub token detected. Revoke and rotate immediately." },
   // The header alone is also in code that reads keys, so the key itself has to follow it.
   { ruleId: "SECRET-PRIVATE-KEY", rx: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----(?:\\+[nr]|[\s"'`+,]|(?:Proc-Type|DEK-Info):[^\n\\]*)*[A-Za-z0-9+/]{32,}/g, msg: "Private key material committed in source file. Rotate key and remove from git." },
@@ -482,6 +542,9 @@ export async function checkLocalRepo(options = {}) {
   const probeHints = extractProbeHints(files);
 
   const database = checkDatabase(files, options.databaseResult);
+  const supabaseStatic = checkSupabaseHardeningFiles(files);
+  const supabaseLive = options.supabaseResult ? readSupabasePosture(options.supabaseResult) : null;
+  const supabaseLiveFindings = supabaseLive?.status === "ok" ? liveSupabaseFindings(supabaseLive.posture) : [];
   const access = checkAccess(files);
   const packages = await checkPackages({
     files, allPaths, ignoreEntries, liveNetwork: !options.offline,
@@ -492,6 +555,8 @@ export async function checkLocalRepo(options = {}) {
     ...detectSecrets(files),
     ...detectClientServiceKey(files),
     ...database.findings.map((f) => ({ ...f, category: "rls-auth" })),
+    ...supabaseStatic,
+    ...supabaseLiveFindings,
     ...access.findings.map((f) => ({ ...f, category: f.ruleId === "STRIPE-RAW-BODY" ? "payments" : "rls-auth" })),
     ...detectPythonSecurity(files),
     ...detectWebHardening(files),
@@ -553,11 +618,13 @@ export async function checkLocalRepo(options = {}) {
   const hasBlocker = findings.some((f) => f.severity === "critical" || f.severity === "high");
   const missingFiles = !files.length || (fileCoverage && (fileCoverage.unreadableDirs > 0 || fileCoverage.read !== fileCoverage.listed));
   const gaps = options.offline ? [] : packageGaps(packages);
-  const incomplete = Boolean(missingFiles || gaps.length || database.failed);
+  const supabaseFailed = Boolean(supabaseLive && supabaseLive.status !== "ok");
+  const incomplete = Boolean(missingFiles || gaps.length || database.failed || supabaseFailed);
   const notes = [
     ...(!files.length ? ["We found no files to check."] : missingFiles ? [`We read ${fileCoverage.read} of ${fileCoverage.listed} files${fileCoverage.unreadableDirs ? ` and couldn't open ${fileCoverage.unreadableDirs} folders` : ""}.`] : []),
     ...gaps,
     ...database.notes,
+    ...(supabaseLive ? [supabaseLive.message] : []),
     ...(access.unsure.length ? [`We couldn't follow the login check in ${access.unsure.length === 1 ? "one place" : `${access.unsure.length} places`}: ${access.unsure.slice(0, 5).map((u) => `${u.path} (${u.name})`).join(", ")}${access.unsure.length > 5 ? " and more" : ""}.`] : []),
   ];
   const verdict = hasBlocker ? "block" : incomplete ? "error" : findings.length > 0 ? "warn" : "pass";
@@ -578,6 +645,9 @@ export async function checkLocalRepo(options = {}) {
     findings,
     developmentOnly: packages.developmentOnly.map((p) => ({ name: p.name, version: p.version, severity: p.severity, path: p.file, advisories: p.advisories.length })),
     database: database.summary,
+    supabasePosture: supabaseLive?.status === "ok"
+      ? { status: "ok", projectRef: supabaseLive.posture.project_ref, projectName: supabaseLive.posture.project_name, checkedAt: supabaseLive.posture.checked_at, checklist: summarizeSupabaseChecklist(supabaseLive.posture) }
+      : supabaseLive ? { status: supabaseLive.status } : { status: "not_checked" },
     access: { entryPoints: access.entryPoints, checkedInCode: access.checkedInCode, behindSiteLogin: access.behindSiteLogin, unsure: access.unsure },
     patches,
     unpatchableCriticalFindingIds,

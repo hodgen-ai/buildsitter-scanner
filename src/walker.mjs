@@ -36,7 +36,7 @@ const BINARY_EXTS = new Set([
   ".pdf", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".sqlite", ".db", ".wasm", ".bin", ".pyc",
 ]);
 
-const INSPECTABLE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|sql|vue|svelte|astro|html|htm|toml|yaml|yml|json|go|rs|tf|env)$/i;
+const INSPECTABLE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|sql|vue|svelte|astro|html|htm|toml|yaml|yml|json|go|rs|tf|env|sh|bash)$/i;
 const INSPECTABLE_BASENAME_RE = /^(?:\.(?:buildsitter|buildrig)ignore|package\.json|pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lock|pyproject\.toml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|go\.mod|Cargo\.lock|vercel\.json|wrangler\.toml|next\.config\.[cm]?[jt]s|\.env(?:\.[^/]+)?)$/i;
 
 function runGit(cwd, args) {
@@ -99,6 +99,24 @@ function isIgnoredBySimpleGitignore(rel, patterns) {
     if (pat.startsWith("*.") && rel.endsWith(pat.slice(1))) return true;
   }
   return false;
+}
+
+function decodeLocalBuffer(buf, utf8Decoder) {
+  if (buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))) {
+    if (buf.length % 2 !== 0) return null;
+    const isLe = buf[0] === 0xff;
+    try {
+      return new TextDecoder(isLe ? "utf-16le" : "utf-16be", { fatal: true }).decode(buf.subarray(2));
+    } catch {
+      return null;
+    }
+  }
+  if (isLikelyBinary(buf)) return null;
+  try {
+    return utf8Decoder.decode(buf);
+  } catch {
+    return null;
+  }
 }
 
 function isLikelyBinary(buf) {
@@ -188,9 +206,9 @@ export function walkLocalRepo(rootDir, options = {}) {
         const st = fs.statSync(full);
         if (st.size > maxFileBytes || st.size + bytes > maxBytes) continue;
         const buf = fs.readFileSync(full);
-        if (buf.length !== st.size || isLikelyBinary(buf)) continue;
-        const content = decoder.decode(buf);
-        if (content.startsWith("version https://git-lfs.github.com/spec/v1")) continue;
+        if (buf.length !== st.size) continue;
+        const content = decodeLocalBuffer(buf, decoder);
+        if (content === null || content.startsWith("version https://git-lfs.github.com/spec/v1")) continue;
         files.push({ path: rel, content });
         bytes += buf.length;
       } catch {

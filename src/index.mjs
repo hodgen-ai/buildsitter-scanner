@@ -1,5 +1,13 @@
 export { databaseQuery, readDatabaseResult } from "./database-live.mjs";
 export {
+  checkSupabaseHardeningFiles,
+  collectLiveSupabasePosture,
+  liveSupabaseFindings,
+  readSupabasePosture,
+  summarizeSupabaseChecklist,
+  SUPABASE_POSTURE_FORMAT,
+} from "./supabase-posture.mjs";
+export {
   formatBuildsitterIgnoreLine,
   isFindingIgnored,
   isLiveTargetIgnored,
