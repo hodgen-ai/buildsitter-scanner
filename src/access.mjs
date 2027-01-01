@@ -231,7 +231,7 @@ const OUTSIDE = /^(?:auth|with\w*auth\w*|get\w*(?:session|user|token|claims)\w*|
 const REFUSES = /\bthrow\b|\b(?:redirect|permanentRedirect|notFound|unauthorized|forbidden)\s*\(/;
 const TESTS = /\bif\s*\(|\bcatch\b|\?\s|&&|\|\|/;
 
-const SECRET = String.raw`(?:process\s*\.\s*env|\benv)\s*(?:\.\s*|\[\s*["'])\w*(?:SECRET|TOKEN|KEY|PASSWORD|PASSCODE|PIN)\b`;
+const SECRET = String.raw`(?:process\s*\.\s*env|\benv)\s*(?:\.\s*|\[\s*["'])\w*(?:SECRET|TOKEN|KEY|PASSWORD|PASSCODE|PASS|PIN)\b`;
 const word = (name) => String.raw`(?<![\w$.])${name.replace(/\$/g, "\\$")}(?![\w$])`;
 
 /**
@@ -239,23 +239,32 @@ const word = (name) => String.raw`(?<![\w$.])${name.replace(/\$/g, "\\$")}(?![\w
  * Using a secret to connect, or signing something to send out, does not count.
  */
 function comparesSecret(project, node) {
-  const source = new RegExp(`${SECRET}|\\bcreateHmac\\s*\\(`), secrets = new Set(), sent = new Set();
+  const source = new RegExp(`${SECRET}|\\bcreateHmac\\s*\\(|\\bsubtle\\s*\\.\\s*sign\\s*\\(\\s*(?:["']HMAC["']|\\{[^}]*name\\s*:\\s*["']HMAC["'])`);
+  const secrets = new Set(), sent = new Set();
   if (!/[!=]==?|(?:equal|compare|match|same|verify)\w*\s*\(/i.test(node.masked)) return false;
   for (const { name, target } of project.mentions(node)) {
-    if (target.code?.length < 600 && source.test(target.code) && (!/=>|\bfunction\b/.test(target.masked) || /createHmac/.test(target.masked))) secrets.add(name);
+    if (target.code?.length < 600 && source.test(target.code) && (!/=>|\bfunction\b/.test(target.masked) || /\b(?:createHmac|subtle\s*\.\s*sign)\b/.test(target.masked))) secrets.add(name);
   }
   for (const m of node.masked.matchAll(/\bfunction\s*[\w$]*\s*(?:<[^(]*>)?\(([^()]*(?:\([^()]*\)[^()]*)*)\)|\(([^()]*)\)\s*(?::[^={;]+)?=>|(?<![\w$.])([\w$]+)\s*=>/g)) {
     for (const id of (m[1] ?? m[2] ?? m[3]).replace(/[\w$]+\s*(?::[^,=]+)?=\s*process\s*\.\s*env/g, "").match(/[\w$]+/g) ?? []) sent.add(id);
   }
   const uses = (names, text) => [...names].some((n) => new RegExp(word(n)).test(text));
-  for (let pass = 0; pass < 3; pass++) for (const m of node.masked.matchAll(/(?:const|let|var)\s+(\{[^}]*\}|[\w$]+)[^=;]*=\s*([^;\n]+)/g)) {
-    const kept = m[1].match(/[\w$]+/g) ?? [];
-    const rawDecl = node.code.slice(m.index, m.index + m[0].length);
-    const eqAt = rawDecl.indexOf("=");
-    const rawRhs = eqAt >= 0 ? rawDecl.slice(eqAt + 1) : m[2];
-    const maskedRhs = m[2];
+  const propagate = (lhs, rawRhs, maskedRhs) => {
+    const kept = lhs.match(/[\w$]+/g) ?? [];
     if ((source.test(rawRhs) || uses(secrets, maskedRhs)) && !/createClient|\bnew\s+[\w$.]*[A-Z]/.test(maskedRhs)) kept.forEach((n) => secrets.add(n));
     else if (/\b(?:cookies|headers)\s*\(\s*\)/.test(maskedRhs) || uses(sent, maskedRhs)) kept.forEach((n) => sent.add(n));
+  };
+  for (let pass = 0; pass < 4; pass++) {
+    for (const m of node.masked.matchAll(/(?:const|let|var)\s+(\{[^}]*\}|\[[^\]]*\]|[\w$]+)[^=;]*=\s*([^;\n]+)/g)) {
+      const rawDecl = node.code.slice(m.index, m.index + m[0].length);
+      const eqAt = rawDecl.indexOf("=");
+      propagate(m[1], eqAt >= 0 ? rawDecl.slice(eqAt + 1) : m[2], m[2]);
+    }
+    for (const m of node.masked.matchAll(/(?:^|[;{}\n])\s*([\w$]+)\s*=(?!=)\s*([^;\n]+)/g)) {
+      const rawStmt = node.code.slice(m.index, m.index + m[0].length);
+      const eqAt = rawStmt.indexOf("=");
+      propagate(m[1], eqAt >= 0 ? rawStmt.slice(eqAt + 1) : m[2], m[2]);
+    }
   }
   for (const m of node.code.matchAll(/\[([^\]]*)\]\s*\.\s*(?:some|find)\s*\(\s*\(?\s*([\w$]+)/g)) if (source.test(m[1]) || uses(secrets, m[1])) secrets.add(m[2]);
   const maskedText = (text) => strip(text).masked;
@@ -614,7 +623,9 @@ export function checkAccess(files) {
       const { kind, unsure } = writes(project, node);
       if (unsure || (kind && usesMissing(project, node))) { result.unsure.push({ path, name: node.name }); continue; }
       if (!kind) continue;
-      const gate = at && gateOf(root), behind = gate && gateCovers(gate, urlOf(at[2]), "POST"), signIn = at && SIGN_IN.test(urlOf(at[2]));
+      const signUpAt = node.masked.search(/\.auth\s*(?:\(\s*\))?\s*\.\s*signUp\s*\(/);
+      const signUpFlow = signUpAt >= 0 && actedOn(node, signUpAt);
+      const gate = at && gateOf(root), behind = gate && gateCovers(gate, urlOf(at[2]), "POST"), signIn = (at && SIGN_IN.test(urlOf(at[2]))) || signUpFlow;
       add(node, node.name, {
         ruleId: "NEXT-ACTION-NO-AUTH", severity: kind === "add" || signIn ? "low" : behind || (!at && gate) ? "medium" : "high",
         message: signIn ? `The server action ${node.name} changes records for people who are not signed in yet, as sign-in pages must. Confirm it checks a password, a code or an emailed link first.`
