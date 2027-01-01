@@ -283,7 +283,7 @@ function comparesSecret(project, node) {
  */
 function withoutOptionalChecks(node) {
   const { masked } = node, cut = [];
-  for (const h of masked.matchAll(/(?:const|let|var)\s+([\w$]+)\s*(?::[^=;]+)?=\s*(?:await\s+)?(?:[\w$]+\s*\??\.\s*)*headers\s*(?:\(\s*\)\s*\)?\s*\??\.)?\s*get\s*\(/g)) {
+  for (const h of masked.matchAll(/(?:const|let|var)\s+([\w$]+)\s*(?::[^=;]+)?=\s*(?:await\s+)?(?:[\w$]+\s*\??\.\s*)*headers\s*(?:\(\s*\)\s*\)?\s*)?\??\.\s*get\s*\(/g)) {
     const w = word(h[1]), refusal = String.raw`[^{;]*\)\s*(?:\{[^}]*?)?\b(?:return|throw)\b`;
     for (const m of masked.matchAll(new RegExp(String.raw`\bif\s*\((?=(?:[^()|]*&&)?\s*(?:!!\s*)?${w}\s*(?:&&|\)))`, "g"))) {
       if (m.index < h.index || new RegExp(String.raw`\bif\s*\([^{;]*!\s*${w}${refusal}`).test(masked.slice(h.index, m.index))) continue;
