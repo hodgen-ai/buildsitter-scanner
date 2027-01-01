@@ -226,6 +226,7 @@ const DIRECT = [
 /** Checks that need the quoted text, such as a header name or a column name. */
 const QUOTED = [
   /\.eq\(\s*["'`](?!claim|lease|lock|page|sync|next|cursor|idempotency)(?:hash|(?:\w+_)?(?:token|secret|api_key)|\w*(?:token|code|secret|key|session)_(?:hash|digest))["'`]/,
+  /["'`]rpc\/\w+["'`][\s\S]{0,200}\b(?:p_)?(?:token_)?hash\s*:\s*\w*hash\w*\s*\(/i,
 ];
 const OUTSIDE = /^(?:auth|with\w*auth\w*|get\w*(?:session|user|token|claims)\w*|current\w*user|(?:require|verify|check|ensure|validate|protect)\w*|clerk\w*|authkit\w*|updateSession)$/i;
 const REFUSES = /\bthrow\b|\b(?:redirect|permanentRedirect|notFound|unauthorized|forbidden)\s*\(/;
@@ -458,7 +459,13 @@ function writes(project, node) {
     if (hops < 4) for (const { name, target } of next) {
       if (seen.has(target)) continue;
       seen.add(target);
-      if (/limit|throttle/i.test(name) || (TESTS.test(target.masked) && guard(project, target, 1))) continue;
+      if (/limit|throttle/i.test(name)) {
+        if (/(?:rate|enforce|check|apply|hit|require)\w*(?:limit|throttle)/i.test(name) || /rate[-_]?limit|throttle/i.test(target.file?.path ?? "")) {
+          limited = true;
+        }
+        continue;
+      }
+      if (TESTS.test(target.masked) && guard(project, target, 1)) continue;
       queue.push([target, hops + 1]);
     }
   }
