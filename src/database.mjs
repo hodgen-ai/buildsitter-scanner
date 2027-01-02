@@ -414,12 +414,16 @@ export function checkDatabaseFiles(files) {
     for (const [p, { roles, commands }] of byPolicy) {
       const changes = commands.has("update") || commands.has("delete");
       const who = roles.has("anon") ? "Anyone with your public key" : "Any signed-in user";
+      const missingServiceTo = p.roles.includes("public") && /service[\s_-]?role/i.test(p.name);
+      const serviceNote = missingServiceTo
+        ? " This policy is named for service_role but omits TO service_role, so Postgres applies it to PUBLIC (anon and authenticated)."
+        : "";
       result.findings.push({
         ...base, ruleId: "SUPA-RLS-0024", policyName: p.name, path: p.at.file.path, line: lineAt(p.at.file.content, p.at.index),
         severity: !changes ? "low" : roles.has("anon") ? "high" : "medium",
         message: changes
-          ? `${who} can ${[...commands].join(", ")} any row in ${table} under the rule "${p.name}", going by the migration files. Check the live database to confirm.`
-          : `${who} can add rows to ${table} under the rule "${p.name}". That is normal for a public form. Confirm this table is meant to be one.`,
+          ? `${who} can ${[...commands].join(", ")} any row in ${table} under the rule "${p.name}", going by the migration files.${serviceNote} Check the live database to confirm.`
+          : `${who} can add rows to ${table} under the rule "${p.name}".${serviceNote} That is normal for a public form. Confirm this table is meant to be one.`,
       });
     }
   }

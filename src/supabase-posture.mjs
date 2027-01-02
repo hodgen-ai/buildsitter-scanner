@@ -237,6 +237,39 @@ export function checkSupabaseHardeningFiles(files) {
     });
   }
 
+  // 4. Duplicate parallel migration directories alongside supabase/migrations/ (causes policy drift & stale findings)
+  const supaMigFiles = files.filter((f) => /(?:^|\/)supabase\/migrations\/[^/]+\.sql$/i.test(f.path) && !NOT_LIVE.test(f.path));
+  const altMigFiles = files.filter(
+    (f) => /(?:^|\/)(?:db|database)\/migrations\/[^/]+\.sql$/i.test(f.path) && !NOT_LIVE.test(f.path),
+  );
+  if (supaMigFiles.length > 0 && altMigFiles.length > 0) {
+    const extractTables = (list) => {
+      const set = new Set();
+      for (const f of list) {
+        for (const m of f.content.matchAll(/create\s+(?:unlogged\s+)?table\s+(?:if\s+not\s+exists\s+)?(?:(?:"[^"]+"|[a-zA-Z_][\w$]*)\s*\.\s*)?("[^"]+"|[a-zA-Z_][\w$]*)/gi)) {
+          set.add(plain(m[1]));
+        }
+      }
+      return set;
+    };
+    const supaTables = extractTables(supaMigFiles);
+    const altTables = extractTables(altMigFiles);
+    const overlap = [...altTables].filter((t) => supaTables.has(t));
+    if (overlap.length > 0) {
+      const firstAlt = [...altMigFiles].sort((a, b) => (a.path < b.path ? -1 : 1))[0];
+      const altDir = firstAlt.path.slice(0, firstAlt.path.lastIndexOf("/") + 1);
+      findings.push({
+        ruleId: "SUPA-MIGRATION-DUPLICATE",
+        severity: "low",
+        confirmed: false,
+        category: "rls-auth",
+        path: firstAlt.path,
+        line: 1,
+        message: `Found ${altMigFiles.length} SQL file(s) in ${altDir} creating ${overlap.length} table(s) also defined in supabase/migrations/ (${overlap.slice(0, 4).join(", ")}). Parallel migration folders drift from production and confuse AI agents. Confirm which folder deploys and remove the duplicate copy.`,
+      });
+    }
+  }
+
   return findings;
 }
 

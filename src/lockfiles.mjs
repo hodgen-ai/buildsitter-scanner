@@ -4,9 +4,9 @@ import path from "node:path";
 
 /**
  * @typedef {{path:string, content:string}} RepoFile
- * @typedef {{ecosystem:"npm"|"PyPI"|"Go"|"crates.io", name:string, version:string, scope:"runtime"|"dev"|"unknown", direct:boolean, exact:boolean, file:string}} Installed
+ * @typedef {{ecosystem:"npm"|"PyPI"|"Go"|"crates.io", name:string, version:string, scope:"runtime"|"dev"|"unknown", direct:boolean, exact:boolean, file:string, pulledBy?:string[]}} Installed
  * @typedef {{path:string, status:"read"|"unreadable"|"unsupported"|"too_large", packages:number, note?:string}} Source
- * @typedef {{key:string, name:string, version:string, scope:"runtime"|"dev"|"unknown", direct:boolean, exact?:boolean}} Entry
+ * @typedef {{key:string, name:string, version:string, scope:"runtime"|"dev"|"unknown", direct:boolean, exact?:boolean, pulledBy?:string[]}} Entry
  * @typedef {{entries:Entry[], seen:Set<string>, privateCount:number, folders:string[]}} Lock
  */
 
@@ -76,17 +76,46 @@ function readNpm(text) {
   };
   if (lock.packages && typeof lock.packages === "object") {
     const wanted = new Set();
+    const publicByPath = new Map();
+    const parentsByPkg = new Map();
+    const noteParent = (childName, parentLabel) => {
+      if (!parentLabel || parentLabel.startsWith(`${childName}@`)) return;
+      if (!parentsByPkg.has(childName)) parentsByPkg.set(childName, new Set());
+      parentsByPkg.get(childName).add(parentLabel);
+    };
     for (const [key, meta] of Object.entries(lock.packages)) {
-      if (key.includes("node_modules/")) continue;
-      folders.push(key);
-      for (const name of Object.keys({ ...runtimeOf(meta), ...record(meta.devDependencies) })) wanted.add(name);
+      if (!key.includes("node_modules/")) {
+        folders.push(key);
+        for (const name of Object.keys({ ...runtimeOf(meta), ...record(meta.devDependencies) })) wanted.add(name);
+        continue;
+      }
+      if (meta.link) continue;
+      const at = key.lastIndexOf("node_modules/");
+      const alias = key.slice(at + "node_modules/".length);
+      const aliased = realName(String(meta.version ?? ""));
+      const name = aliased?.name ?? meta.name ?? alias;
+      const version = aliased?.range ?? String(meta.version ?? "");
+      if (PLAIN_VERSION.test(version) && (!meta.resolved || PUBLIC_NPM.test(meta.resolved))) {
+        const label = `${name}@${version}`;
+        publicByPath.set(key, label);
+        for (const depName of Object.keys(runtimeOf(meta))) noteParent(depName, label);
+      }
     }
     for (const [key, meta] of Object.entries(lock.packages)) {
       const at = key.lastIndexOf("node_modules/");
       if (at < 0) continue;
       const name = key.slice(at + "node_modules/".length);
       if (meta.link) { seen.add(name); continue; }
-      add(name, meta, Boolean(meta.dev || meta.devOptional), key.indexOf("node_modules/") === at && wanted.has(name));
+      const isDirect = key.indexOf("node_modules/") === at && wanted.has(name);
+      const beforeCount = entries.length;
+      add(name, meta, Boolean(meta.dev || meta.devOptional), isDirect);
+      if (entries.length > beforeCount && !isDirect) {
+        const pulled = new Set();
+        const nestedParentKey = at > 0 ? key.slice(0, at - 1) : "";
+        if (nestedParentKey && publicByPath.has(nestedParentKey)) pulled.add(publicByPath.get(nestedParentKey));
+        for (const p of parentsByPkg.get(name) ?? []) pulled.add(p);
+        if (pulled.size) entries[entries.length - 1].pulledBy = [...pulled].sort().slice(0, 5);
+      }
     }
   } else if (lock.dependencies && typeof lock.dependencies === "object") {
     const walk = (deps) => {
@@ -170,10 +199,21 @@ function readPnpm(text) {
   } else readRoots(text, 0);
 
   const snapshots = new Map();
+  const parents = new Map();
   for (const item of yamlEntries(yamlSection(text, "snapshots") ?? "", 2)) {
     const block = item.lines.join("\n");
-    snapshots.set(item.key, yamlEntries(block, 4).filter((e) => e.key === "dependencies" || e.key === "optionalDependencies")
-      .flatMap((e) => yamlEntries(e.lines.join("\n"), 6)).map((e) => snapshotKey(e.key, e.value)));
+    const parentId = item.key.replace(/^\//, "").replace(/\(.*$/, "");
+    const children = yamlEntries(block, 4).filter((e) => e.key === "dependencies" || e.key === "optionalDependencies")
+      .flatMap((e) => yamlEntries(e.lines.join("\n"), 6)).map((e) => snapshotKey(e.key, e.value));
+    snapshots.set(item.key, children);
+    if (packages.has(parentId)) {
+      for (const childKey of children) {
+        const childId = childKey.replace(/^\//, "").replace(/\(.*$/, "");
+        if (childId === parentId) continue;
+        if (!parents.has(childId)) parents.set(childId, new Set());
+        parents.get(childId).add(parentId);
+      }
+    }
   }
   const walked = new Map();
   if (snapshots.size && roots.runtime.length + roots.dev.length) {
@@ -185,7 +225,9 @@ function readPnpm(text) {
   for (const [id, flag] of packages) {
     const [name, version] = /** @type {[string,string]} */ (splitAtVersion(id));
     seen.add(name);
-    entries.push({ key: name, name, version, scope: walked.get(id) ?? flag ?? "unknown", direct: direct.has(id) });
+    const isDirect = direct.has(id);
+    const pulledBy = !isDirect && parents.has(id) ? [...parents.get(id)].sort().slice(0, 5) : undefined;
+    entries.push({ key: name, name, version, scope: walked.get(id) ?? flag ?? "unknown", direct: isDirect, ...(pulledBy?.length ? { pulledBy } : {}) });
   }
   return { entries, seen, privateCount, folders };
 }
@@ -397,7 +439,11 @@ export function readDependencies(files, allPaths) {
       known.scope = wider(known.scope, e.scope);
       known.direct ||= e.direct;
       known.exact ||= e.exact ?? true;
-    } else packages.set(key, { ecosystem, name: e.name, version: e.version, scope: e.scope, direct: e.direct, exact: e.exact ?? true, file });
+      if (e.pulledBy?.length) {
+        known.pulledBy = [...new Set([...(known.pulledBy ?? []), ...e.pulledBy])].sort().slice(0, 5);
+      }
+      if (known.direct) delete known.pulledBy;
+    } else packages.set(key, { ecosystem, name: e.name, version: e.version, scope: e.scope, direct: e.direct, exact: e.exact ?? true, file, ...(!e.direct && e.pulledBy?.length ? { pulledBy: e.pulledBy } : {}) });
   };
   const source = (file, status, count = 0, note) => sources.push({ path: file, status, packages: count, ...(note ? { note } : {}) });
 

@@ -55,8 +55,12 @@ export function rateMatch(advisories, { scope, exact }) {
 
 const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
-/** Plain words for one package. `online` is false when no live lookup ran. */
-export function describePackage({ name, version, scope, exact, advisories, upgrade, online }, today = new Date()) {
+/**
+ * Plain words for one package. `online` is false when no live lookup ran.
+ * @param {{name:string, version:string, scope:"runtime"|"dev"|"unknown", direct?:boolean, pulledBy?:string[], exact:boolean, advisories:Advisory[], upgrade:{kind:string, version?:string, verified?:boolean}, online:boolean}} item
+ * @param {Date} [today]
+ */
+export function describePackage({ name, version, scope, direct = false, pulledBy = undefined, exact, advisories, upgrade, online }, today = new Date()) {
   const malware = advisories.some((a) => a.malware);
   const flaws = plural(advisories.length, "known flaw");
   const title = malware ? `${name} ${version} contains known malware`
@@ -65,6 +69,9 @@ export function describePackage({ name, version, scope, exact, advisories, upgra
   if (advisories.some((a) => a.exploited && !a.malware)) effect.push("Attackers are already using one of these flaws, according to CISA.");
   if (exact) effect.push("We matched the version you install. We didn't check whether your app uses the affected feature.");
   else effect.push("We only know the lowest version you allow. You may already install a newer one.");
+  if (!direct && Array.isArray(pulledBy) && pulledBy.length > 0) {
+    effect.push(`Pulled in by ${pulledBy.slice(0, 3).join(", ")}${pulledBy.length > 3 ? " and more" : ""}.`);
+  }
   if (advisories.some((a) => a.needsCheck)) effect.push("The Next.js middleware flaw only matters if your app uses middleware. We found no middleware file.");
   const windows = advisories.filter((a) => a.windowsOnly).length;
   if (windows) effect.push(`${windows === advisories.length ? windows === 1 ? "This only matters" : "These only matter" : `${windows} of these only matter${windows === 1 ? "s" : ""}`} if the code runs on Windows.`);
