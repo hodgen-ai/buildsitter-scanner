@@ -334,7 +334,14 @@ function replay(files) {
   const supabase = sql.some((f) => /(?:^|\/)supabase\//i.test(f.path) || /\bauth\s*\.\s*uid\s*\(|\bservice_role\b|\bto\s+(?:anon|authenticated)\b/i.test(f.content))
     || files.some((f) => /(?:^|\/)package\.json$/.test(f.path) ? f.content.includes("@supabase/") : /\.(?:[cm]?[jt]sx?|py)$/i.test(f.path) && /\.supabase\.co\b|@supabase\//.test(f.content));
   const databases = new Map();
-  for (const f of supabase ? [...sql].sort((a, b) => a.path < b.path ? -1 : 1) : []) {
+  const isTimestampedMigration = (p) => /(?:^|\/)(?:migrations|drizzle)\//i.test(p);
+  const compareSqlOrder = (a, b) => {
+    const am = isTimestampedMigration(a.path) ? 1 : 0;
+    const bm = isTimestampedMigration(b.path) ? 1 : 0;
+    if (am !== bm) return am - bm;
+    return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+  };
+  for (const f of supabase ? [...sql].sort(compareSqlOrder) : []) {
     const root = rootOf(f.path);
     if (!databases.has(root)) databases.set(root, new Database());
     const db = databases.get(root);

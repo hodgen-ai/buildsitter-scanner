@@ -68,11 +68,18 @@ export function checkSupabaseHardeningFiles(files) {
   if (!isSupabaseRepo(files)) return findings;
 
   // 1. SQL views created without security_invoker = true (mirrors Security Advisor security_definer_view)
+  // Order baseline schema files (e.g. supabase/schema.sql) before timestamped migrations/* so
+  // forward migrations altering views or RLS always apply after the baseline definition.
+  const isTimestampedMigration = (p) => /(?:^|\/)(?:migrations|drizzle)\//i.test(p);
+  const compareSqlOrder = (a, b) => {
+    const am = isTimestampedMigration(a.path) ? 1 : 0;
+    const bm = isTimestampedMigration(b.path) ? 1 : 0;
+    if (am !== bm) return am - bm;
+    return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+  };
   let sql = files.filter((f) => /\.sql$/i.test(f.path) && !NOT_LIVE.test(f.path));
   const migrations = sql.filter((f) => MIGRATION.test(f.path));
-  sql = (migrations.length ? migrations : sql.filter((f) => !ONE_OFF.test(f.path))).sort((a, b) =>
-    a.path < b.path ? -1 : 1,
-  );
+  sql = (migrations.length ? migrations : sql.filter((f) => !ONE_OFF.test(f.path))).sort(compareSqlOrder);
 
   const views = new Map();
   for (const f of sql) {
